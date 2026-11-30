@@ -316,7 +316,7 @@ class Stock(Stock):
         str_tecnologia = self.unlist(tecnologia)
         return self.FORMS_ID_FTTH if str_tecnologia == 'fibra' else self.FORMS_ID_COBRE
 
-    def get_records_orden_de_servicio(self, desde, hasta, tecnologia, conexiones=None, copes=None):
+    def get_records_orden_de_servicio(self, desde, hasta, tecnologia, conexiones=None, copes=None, expedientes=None):
         print(f'... consultando OS desde {desde} hasta {hasta}')
         """
         Consulta los registros de Orden de Servicio dentro del periodo indicado y los agrupa por conexion.
@@ -373,7 +373,24 @@ class Stock(Stock):
             match_query[f'answers.633d9f63eb936fb6ec9bf580'] = {'$nin': ['degradado']}
             match_query[f'answers.6a0be77a2b38ce3a6333e3fc'] = {'$nin': ['sí']}
 
-        if conexiones:
+        if expedientes is not None:
+            # Filtro por contratista: la OS entra si su connection_id es del
+            # contratista o, en su defecto (sin connection_id), si su expediente
+            # es de uno de sus tecnicos. Asi nunca se traen OS de otra conexion.
+            # Va en $and porque match_query ya tiene un $or (fechas).
+            # El expediente se manda como int y str (en la OS puede venir como texto).
+            exps = list(expedientes) + [str(e) for e in expedientes]
+            match_query['$and'] = [{'$or': [
+                {'connection_id': {'$in': conexiones or []}},
+                {
+                    'connection_id': None, # no existe o es null -> se asigna por expediente
+                    '$or': [
+                        {f'answers.{f["connection_email_1"]}': {'$in': exps}},
+                        {f'answers.{f["connection_email_2"]}': {'$in': exps}},
+                    ],
+                },
+            ]}]
+        elif conexiones:
             match_query['connection_id'] = {'$in': conexiones}
         if copes:
             match_query[f'answers.{f["cope"]}'] = {'$in': copes}
@@ -528,6 +545,40 @@ class Stock(Stock):
             for r in records_contratistas
             if r.get(self.field_id_catalog_id_user)
         }
+
+    def get_filtro_contratista(self, nombre_contratista, dict_contratistas):
+        """
+        Obtiene los id_user del contratista (por nombre, en el catalogo de
+        Contratistas 1.0) y los Numeros de Expediente de sus tecnicos activos
+        en la forma de Expedientes de Tecnicos, para filtrar el query de
+        Ordenes de Servicio (ver get_records_orden_de_servicio()).
+        Args:
+            nombre_contratista (str): Nombre del contratista
+            dict_contratistas (dict): Resultado de get_all_contratistas_catalog()
+        Return:
+            tuple[list[int], list[int]]: (ids de usuario, expedientes). ids vacio = no existe en el catalogo
+        """
+        ids = [id_user for id_user, data in dict_contratistas.items() if data.get('nombre') == nombre_contratista]
+        if not ids:
+            return [], []
+
+        records_expedientes = self.cr_admin.find({
+            'form_id': self.FORM_ID_EXP_TECNICOS,
+            'deleted_at': {'$exists': False},
+            'answers.590a4761f851c20e60ac168c': 'activo',
+            f'answers.5f344a0476c82e1bebc991d5.{self.field_id_catalog_id_user}': {'$in': ids + [str(i) for i in ids]},
+        }, {
+            'answers.f1216500a010000000000001': 1, # Numero de Expediente
+        })
+
+        expedientes = []
+        for record in records_expedientes:
+            expediente = record.get('answers', {}).get('f1216500a010000000000001')
+            if expediente not in (None, '') and expediente not in expedientes:
+                expedientes.append(expediente)
+
+        print(f'... contratista {nombre_contratista}: ids = {ids} expedientes = {len(expedientes)}')
+        return ids, expedientes
     
     def get_row_for_xls(self, folio_os, data_os, name_conexion, tipo_de_tarea, version=1):
         if version == 1:
@@ -875,7 +926,10 @@ class Stock(Stock):
             tecnologia = self.data.get('tecnologia')
             wh_origen = self.set_source_warehouse_name( self.data.get('almacen_origen') )
             type_report = self.data.get('tipo_reporte')
+            # Opcional: calcular solo para un contratista (por nombre)
+            contratista_filtro = self.data.get('contratista')
         else:
+            contratista_filtro = None
             self.current_record['answers'].pop('6a032714b2194f0f517accc2', None)
             self.current_record['answers'].pop('6a83a116e0a44de46b0e9f08', None)
             self.set_status('procesando')
@@ -910,24 +964,41 @@ class Stock(Stock):
                 val_wh_origen, val_wh_destino = self.get_source_and_destination_warehouse_names(wh_origen)
                 return self.set_status('error', f'No hay COPES configurados en el catálogo para la pareja de almacenes "{val_wh_origen} → {val_wh_destino}"')
 
-        records_orden_servicio = self.get_records_orden_de_servicio(desde, hasta, tecnologia, copes=copes)
+        dict_contratistas = self.get_all_contratistas_catalog()
+
+        conexiones_contratista, expedientes_contratista = None, None
+        if contratista_filtro:
+            conexiones_contratista, expedientes_contratista = self.get_filtro_contratista(contratista_filtro, dict_contratistas)
+            if not conexiones_contratista:
+                return self.set_status('error', f'El contratista "{contratista_filtro}" no existe en el catálogo de Contratistas')
+
+        records_orden_servicio = self.get_records_orden_de_servicio(
+            desde, hasta, tecnologia, conexiones=conexiones_contratista, copes=copes, expedientes=expedientes_contratista
+        )
         # print('records_orden_servicio =',list(records_orden_servicio))
         # stop
 
         group_conexiones, dict_email_id_conexion, dict_folios_reclamados = self.get_conexiones_orden_servicio(records_orden_servicio)
 
+        msg_sin_os_contratista = f'No se encontraron órdenes de servicio para el contratista "{contratista_filtro}" en el periodo indicado'
+
         if not group_conexiones:
+            if contratista_filtro:
+                return self.set_status('error', msg_sin_os_contratista)
             return self.set_status('error', 'No se encontraron registros de orden de servicio con el periodo indicado')
 
         total_rows_materiales, total_no_aplican = [], []
         total_folios_considerados_fibra, total_folios_considerados_cobre = [], []
         total_folios_no_considerados_fibra, total_folios_no_considerados_cobre = [], []
 
-        dict_contratistas = self.get_all_contratistas_catalog()
-
         for email_conexion, data_area in group_conexiones.items():
             id_conexion = dict_email_id_conexion.get(email_conexion)
             data_contratista = dict_contratistas.get(id_conexion, {})
+
+            # Red de seguridad: el query ya viene filtrado, pero el vale solo debe
+            # llevar al contratista solicitado (misma llave que build_vale_por_contratista)
+            if contratista_filtro and data_contratista.get('nombre') != contratista_filtro:
+                continue
 
             for area_to, data_tecnologia in data_area.items():
                 for tecnologia_to, data_location in data_tecnologia.items():
@@ -944,6 +1015,9 @@ class Stock(Stock):
                         total_folios_no_considerados_cobre.extend(no_aplican_cobre)
 
                         total_no_aplican.extend(msgs_no_aplica)
+
+        if contratista_filtro and not total_rows_materiales:
+            return self.set_status('error', msg_sin_os_contratista)
 
         if not self.front_request:
             self.make_xls(self.header_material, total_rows_materiales, self.field_id_file_estimacion)
