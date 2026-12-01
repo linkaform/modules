@@ -291,7 +291,7 @@ class Stock(Stock):
         if not final_contratista:
             return None
 
-        copes = list(self.get_copes_to_filter(wh_origen).keys())
+        copes = list(self.get_copes_to_filter(wh_origen, es_salida=True).keys())
         if not copes:
             print(f"ADVERTENCIA: no hay COPES configurados para el almacen origen '{wh_origen}'")
             return None

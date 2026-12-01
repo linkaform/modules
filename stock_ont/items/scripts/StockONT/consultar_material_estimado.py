@@ -958,10 +958,14 @@ class Stock(Stock):
         copes, data_copes = None, {}
         # Los reportes de produccion nacional incluyen todos los COPES (Puebla y Camarones)
         if self.front_request and not is_report_produccion_nacional:
-            data_copes = self.get_copes_to_filter(wh_origen)
+            # El vale por contratista genera Salidas: el filtro de almacenes se invierte
+            es_salida = type_report == 'vale_por_contratista'
+            data_copes = self.get_copes_to_filter(wh_origen, es_salida=es_salida)
             copes = list( data_copes.keys() )
             if not copes:
                 val_wh_origen, val_wh_destino = self.get_source_and_destination_warehouse_names(wh_origen)
+                if es_salida:
+                    val_wh_origen, val_wh_destino = val_wh_destino, val_wh_origen
                 return self.set_status('error', f'No hay COPES configurados en el catálogo para la pareja de almacenes "{val_wh_origen} → {val_wh_destino}"')
 
         dict_contratistas = self.get_all_contratistas_catalog()

@@ -991,15 +991,22 @@ class Stock(Stock):
             return "Camarones", "Puebla"
         return wh_origen, "Camarones"
     
-    def get_copes_to_filter(self, wh_origen=None):
+    def get_copes_to_filter(self, wh_origen=None, es_salida=False):
         """
         Consulta el catálogo de COPES segun el Tipo de Corte (Semanal, Mensual o Todo)
+
+        En Transferencias el almacén origen se busca en WH Origen del catálogo.
+        En Salidas (es_salida=True) el filtro se invierte: el material sale del
+        almacén, así que el almacén origen se busca en WH Destino del catálogo
+        (ej. salida desde Camarones -> WH Origen = Puebla, WH Destino = Camarones).
         """
         FIELD_WH_ORIGEN = "6aa8238ae98ccc0950307a03"
         FIELD_WH_DESTINO = "6aa8238ae98ccc0950307a04"
 
         val_wh_origen, val_wh_destino = self.get_source_and_destination_warehouse_names(wh_origen)
-        
+        if es_salida:
+            val_wh_origen, val_wh_destino = val_wh_destino, val_wh_origen
+
         answers_filter = {"$and":[
             {FIELD_WH_ORIGEN: val_wh_origen},
             {FIELD_WH_DESTINO: val_wh_destino},
