@@ -90,14 +90,8 @@ class Stock(Stock):
             'capture_num_serie': self.f['capture_num_serie'],
         }
 
-        # Clasificacion de recipient.type para el reporte 'vale_por_contratista'
-        self.NOMBRES_TECNICO_PROPIO = {"Tecnicos PC Carso", "Tecnicos PC Metro", "Tecnicos PC Sureste"}
-        self.NOMBRES_SOCIO_COMERCIAL = {
-            "IASA - Diana Lidia Reyes García",
-            "SR - Guadalupe Avalos Sánchez",
-            "ENDA Blanca Saldaña Solares",
-            "LAT - Carlos Hernández García"
-        }
+        # NOMBRES_TECNICO_PROPIO / NOMBRES_SOCIO_COMERCIAL y classify_recipient_type()
+        # viven en stock_ont_utils.Stock
 
         # field_id de las formas de Orden de Servicio (FORMS_ID_FTTH / FORMS_ID_COBRE)
         self.orden_servicio_fields = {
@@ -286,19 +280,6 @@ class Stock(Stock):
             for r in records_products
             if r.get(f['codigo'])
         }
-
-    def classify_recipient_type(self, nombre_contratista, supervisor=None):
-        """
-        Clasifica recipient.type para el reporte 'vale_por_contratista'.
-        Prioridad: tecnico_propio, socio_comercial, supervisor (si el cope del contratista tiene supervisor_responsable).
-        """
-        if nombre_contratista in self.NOMBRES_TECNICO_PROPIO:
-            return 'tecnico_propio'
-        if nombre_contratista in self.NOMBRES_SOCIO_COMERCIAL:
-            return 'socio_comercial'
-        if supervisor:
-            return 'supervisor'
-        return 'contratista'
 
     def get_supervisor_from_copes(self, copes_contratista, data_copes):
         """

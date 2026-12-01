@@ -133,9 +133,12 @@ class Stock(Stock):
 
         final_contratista = recipient_data.get('finalContratista')
         if final_contratista:
-            info_catalog_contratista = self.find_warehouse_dest_catalog(final_contratista, find_by_wh=True)
-            if info_catalog_contratista:
-                answers_recipient[self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID] = info_catalog_contratista
+            # Almacen destino: ya viene validado desde generar_salidas, asi que no se
+            # consulta el catalogo. Location = finalLocation o "Almacen Fibra" por default.
+            answers_recipient[self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID] = {
+                self.stk.WH.f['warehouse_dest']: final_contratista,
+                self.stk.WH.f['warehouse_location_dest']: recipient_data.get('finalLocation') or 'Almacen Fibra',
+            }
 
             info_contratistas_1_0 = self.find_contratista_catalog(final_contratista)
             # print(f"+++ info_contratistas_1_0 = {info_contratistas_1_0}")

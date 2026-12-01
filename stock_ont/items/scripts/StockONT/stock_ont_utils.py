@@ -378,6 +378,31 @@ class Stock(Stock):
         # que no validan permisos no paguen las consultas de grupos.
         self._users_by_group = {}
 
+        # Catalogo Warehouse Location Destination (WAREHOUSE_LOCATION_DEST)
+        self.CATALOG_ID_WH_LOCATIONS_DEST = 133013
+
+        # Clasificacion de recipient.type (ver classify_recipient_type())
+        self.NOMBRES_TECNICO_PROPIO = {"Tecnicos PC Carso", "Tecnicos PC Metro", "Tecnicos PC Sureste"}
+        self.NOMBRES_SOCIO_COMERCIAL = {
+            "IASA - Diana Lidia Reyes García",
+            "SR - Guadalupe Avalos Sánchez",
+            "ENDA Blanca Saldaña Solares",
+            "LAT - Carlos Hernández García"
+        }
+
+    def classify_recipient_type(self, nombre_contratista, supervisor=None):
+        """
+        Clasifica recipient.type para el reporte 'vale_por_contratista'.
+        Prioridad: tecnico_propio, socio_comercial, supervisor (si el cope del contratista tiene supervisor_responsable).
+        """
+        if nombre_contratista in self.NOMBRES_TECNICO_PROPIO:
+            return 'tecnico_propio'
+        if nombre_contratista in self.NOMBRES_SOCIO_COMERCIAL:
+            return 'socio_comercial'
+        if supervisor:
+            return 'supervisor'
+        return 'contratista'
+
     def get_data_current_user(self):
         """
         Decodifica el jwt que viene en el payload. Si no viene, esta expirado
