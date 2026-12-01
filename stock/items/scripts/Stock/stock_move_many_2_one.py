@@ -459,6 +459,54 @@ class Stock(Stock):
             print('valido hay suficientes... pero en este caso no deberia...')
         return True
 
+    def detect_proceso_onts(self):
+        """
+        Para registros creados sin Excel (p. ej. desde stock_ont): si el
+        move_group trae solo ONTs de un mismo producto, activa proceso_onts y
+        regresa header/records con el mismo formato que deja carga_onts, para
+        que el registro siga el flujo ONT existente sin cambios.
+
+        Es ONT si: todas las lineas tienen serie y cantidad 1, son del mismo
+        producto, y el SKU tiene "Captura serie" = Si en el catalogo.
+
+        return: (header, records) o (None, None) si no es salida de ONTs
+        """
+        move_group = self.answers.get(self.f['move_group'], [])
+        if not move_group:
+            return None, None
+
+        products = set()
+        records = []
+        for row in move_group:
+            product = row.get(self.CATALOG_INVENTORY_OBJ_ID, {})
+            serie = product.get(self.f['lot_number'])
+            if row.get(self.f['move_group_qty']) != 1 or not serie:
+                print('detect_proceso_onts: hay lineas sin serie o con cantidad != 1, flujo normal')
+                return None, None
+            products.add((
+                product.get(self.Product.f['product_code']),
+                product.get(self.Product.f['product_sku']),
+            ))
+            records.append([serie])
+
+        if len(products) != 1:
+            print('detect_proceso_onts: el registro trae mas de un producto, flujo normal')
+            return None, None
+
+        product_code, _ = products.pop()
+        sku_records = self.lkf_api.search_catalog(
+            self.Product.SKU_ID, self.product_sku_query([product_code])) or []
+        captura_serie = any(
+            str(self.unlist(r.get(self.mf['capture_num_serie'])) or '').strip().lower() in ('si', 'sí')
+            for r in sku_records
+        )
+        if not captura_serie:
+            print(f'detect_proceso_onts: {product_code} no captura serie, flujo normal')
+            return None, None
+
+        self.proceso_onts = True
+        return {'serie_ont': 0}, records
+
     def validate_lote_size(self, product_code, product_sku, warehouse, location, product_lot, lote_size):
         stock_size = self.get_direct_stock(product_code, product_sku, warehouse, location, product_lot)
         return stock_size - lote_size
@@ -497,6 +545,10 @@ if __name__ == '__main__':
     if header:
         if not records:
             stock_obj.LKFException('El archivo cargado no contiene datos, favor de revisar')
+    else:
+        header_onts, records_onts = stock_obj.detect_proceso_onts()
+        if stock_obj.proceso_onts:
+            header, records = header_onts, records_onts
     groups = []
     if stock_obj.proceso_onts:
         stock_obj.sync_catalogs = False

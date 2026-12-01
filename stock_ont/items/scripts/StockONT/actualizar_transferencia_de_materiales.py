@@ -79,7 +79,8 @@ class Stock(Stock):
         items ya presentes en self.data de la Transferencia de Materiales.
 
         Returns:
-            dict: respuestas {field_id: valor} para STOCK_ONE_MANY_ONE.
+            dict: respuestas {field_id: valor} para STOCK_ONE_MANY_ONE, sin
+                `move_group` (lo arma post_stock_one_many_one_split).
         """
         return {
             self.f['fecha_recepcion']: self.today_str(date_format='datetime'),
@@ -87,12 +88,11 @@ class Stock(Stock):
             self.f['stock_move_comments']: f"Traspaso autorizado - Transferencia {self.data.get('folio')}",
             self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID: self.find_warehouse_location_catalog(self.data.get('originWarehouse')),
             self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID: self.find_warehouse_dest_catalog(self.data.get('destinationWarehouse')),
-            self.f['move_group']: self.build_move_group_lines(),
         }
 
     def generar_traspaso_stock_one_many_one(self):
         answers_stock_one_many_one = self.build_answers_stock_one_many_one()
-        return self.post_stock_one_many_one(answers_stock_one_many_one, {
+        return self.post_stock_one_many_one_split(answers_stock_one_many_one, {
             "process": "Transferencia de Materiales",
             "action": "Generar Salida por Traspaso Autorizado",
             "script": "actualizar_transferencia_de_materiales.py",

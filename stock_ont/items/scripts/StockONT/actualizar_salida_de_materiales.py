@@ -196,7 +196,8 @@ class Stock(Stock):
             answers_salida (dict): respuestas ya armadas de la Salida.
 
         Returns:
-            dict: respuestas {field_id: valor} para STOCK_ONE_MANY_ONE.
+            dict: respuestas {field_id: valor} para STOCK_ONE_MANY_ONE, sin
+                `move_group` (lo arma post_stock_one_many_one_split).
         """
         return {
             self.f['fecha_recepcion']: self.today_str(date_format='datetime'),
@@ -204,12 +205,11 @@ class Stock(Stock):
             self.f['stock_move_comments']: f"Salida entregada - Salida de Material {self.data.get('folio')}",
             self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID),
             self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID),
-            self.f['move_group']: self.build_move_group_lines(),
         }
 
     def generar_traspaso_stock_one_many_one(self, answers_salida):
         answers_stock_one_many_one = self.build_answers_stock_one_many_one(answers_salida)
-        return self.post_stock_one_many_one(answers_stock_one_many_one, {
+        return self.post_stock_one_many_one_split(answers_stock_one_many_one, {
             "process": "Salida de Material",
             "action": "Generar Salida por Entrega de Material",
             "script": "actualizar_salida_de_materiales.py",

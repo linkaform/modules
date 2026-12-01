@@ -427,6 +427,16 @@ class Stock(Stock):
 
         return False, ''
 
+    def is_user_siga_materiales(self):
+        """
+        True si quien envia es la cuenta siga_materiales (account_id 17860).
+        Se compara por user_id y, por si el jwt no lo trae, por username/email.
+        """
+        user = self.current_user or {}
+        if self.current_user_id == 17860:
+            return True
+        return 'siga_materiales' in (user.get('username'), user.get('email'))
+
     def is_user_national_admin(self):
         """
         national_admin ya no forma parte de siga_admin_groups: cada script
@@ -1037,18 +1047,22 @@ class Stock(Stock):
 
     def build_move_group_lines(self, items=None):
         """
-        Arma el grupo repetitivo `move_group` de STOCK_ONE_MANY_ONE a partir
-        de los items (por defecto self.data['items']). Se genera una linea por
-        numero de serie capturado (lot_number); si un item no trae series
-        (material a granel), se genera una sola linea agregada con la cantidad
-        recibida.
+        Arma las filas del grupo repetitivo `move_group` de STOCK_ONE_MANY_ONE
+        a partir de los items (por defecto self.data['items']), separando las
+        ONTs del resto del material. Las ONTs (sku con "Captura serie" = Si y
+        con series capturadas) generan una linea por serie con cantidad 1,
+        agrupadas por producto, porque stock_move_many_2_one procesa las ONTs
+        con un registro por producto (ver detect_proceso_onts). El resto genera
+        una linea por serie, o una sola linea con la cantidad recibida si es
+        material a granel.
 
         Returns:
-            list[dict]: filas para el campo self.f['move_group'].
+            dict: {'onts': {(product_code, sku): [filas]}, 'materiales': [filas]}
         """
         if items is None:
             items = self.data.get('items', [])
 
+        onts_lines = {}
         move_group_lines = []
         for item in items:
             sku = item.get('sku')
@@ -1064,7 +1078,18 @@ class Stock(Stock):
             }
 
             serials = self._get_item_serials(item)
-            if serials:
+            captura_serie = str(self.unlist(info_catalog_sku.get(self.f['capture_num_serie'])) or '').strip().lower() in ('si', 'sí')
+            if serials and captura_serie:
+                product_key = (product_info[self.f['product_code']], product_info[self.f['sku']])
+                for serial in serials:
+                    onts_lines.setdefault(product_key, []).append({
+                        self.CATALOG_INVENTORY_OBJ_ID: {
+                            **product_info,
+                            self.f['lot_number']: serial.get('value'),
+                        },
+                        self.f['move_group_qty']: 1,
+                    })
+            elif serials:
                 for serial in serials:
                     move_group_lines.append({
                         self.CATALOG_INVENTORY_OBJ_ID: {
@@ -1080,7 +1105,50 @@ class Stock(Stock):
                     self.f['move_group_qty']: self.get_delivered_quantity(item),
                 })
 
-        return move_group_lines
+        return {'onts': onts_lines, 'materiales': move_group_lines}
+
+    def post_stock_one_many_one_split(self, base_answers, device_properties):
+        """
+        Crea las salidas en STOCK_ONE_MANY_ONE separando ONTs y material: un
+        registro por cada producto de ONTs (para que stock_move_many_2_one
+        active proceso_onts) y uno con el resto del material. Se postean
+        primero las ONTs; al primer error se detiene.
+
+        Si un registro ya se creo y uno posterior falla, el stock del primero
+        ya se movio y no se revierte: solo se reporta en la respuesta.
+
+        Args:
+            base_answers (dict): respuestas sin `move_group` (almacenes, fecha,
+                status, comentario).
+            device_properties (dict): ver post_stock_one_many_one.
+
+        Returns:
+            dict: {'status_code', 'onts': [respuestas], 'materiales': respuesta};
+            status_code es 201 solo si todos los registros se crearon.
+        """
+        lines = self.build_move_group_lines()
+        comment = base_answers.get(self.f['stock_move_comments'], '')
+        response = {'status_code': 201, 'onts': [], 'materiales': None}
+
+        for (product_code, sku), onts in lines['onts'].items():
+            answers = deepcopy(base_answers)
+            answers[self.f['stock_move_comments']] = f"{comment} (ONTs {sku})"
+            answers[self.f['move_group']] = onts
+            res = self.post_stock_one_many_one(answers, device_properties)
+            response['onts'].append(res)
+            if res.get('status_code') != 201:
+                response['status_code'] = res.get('status_code') or 400
+                return response
+
+        if lines['materiales']:
+            answers = deepcopy(base_answers)
+            answers[self.f['move_group']] = lines['materiales']
+            res = self.post_stock_one_many_one(answers, device_properties)
+            response['materiales'] = res
+            if res.get('status_code') != 201:
+                response['status_code'] = res.get('status_code') or 400
+
+        return response
 
     def post_stock_one_many_one(self, answers, device_properties):
         """
@@ -1107,7 +1175,10 @@ class Stock(Stock):
             'answers': answers,
         })
         metadata['folio'] = f"TRASPASO-{str(int(random.random() * 1000))}"
-        return self.lkf_api.post_forms_answers(metadata, jwt_settings_key='JWT_ADMIN')
+        # siga_materiales es la cuenta duenia de la forma: postea con sus propias
+        # credenciales. Cualquier otro usuario necesita la jwt de Admin.
+        jwt_key = False if self.is_user_siga_materiales() else 'JWT_ADMIN'
+        return self.lkf_api.post_forms_answers(metadata, jwt_settings_key=jwt_key)
 
     def get_record_firma_externa(self, folio, tipo_operacion):
         """
