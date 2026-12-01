@@ -283,9 +283,15 @@ class Stock(Stock):
         """
         Siguiente folio del Vale de Materiales: ultimo folio numerico + 1 a 8
         digitos (mismo criterio que get_last_record_vale() en
-        infosync_scripts/PCI/crear_vales_de_materiales.py).
+        infosync_scripts/PCI/crear_vales_de_materiales.py). Los Vales viven en
+        la BD de Admin (1259), por eso se consulta con su conexion.
         """
-        last_record_vale = self.cr.find_one(
+        from pci_get_connection_api import CollectionConnection
+        cr_admin = CollectionConnection(
+            1259, self.settings, username=self.ADMIN_USER, api_key=self.ADMIN_APIKEY
+        ).get_collections_connection()
+
+        last_record_vale = cr_admin.find_one(
             {'form_id': self.FORM_ID_VALES_MATERIALES, 'deleted_at': {'$exists': False}},
             {'folio': 1},
             sort=[('created_at', -1)]
