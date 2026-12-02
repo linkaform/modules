@@ -162,14 +162,21 @@ class Stock(Stock):
         `transit.driverSignature` comparten los mismos campos de firma
         (field_delivery_signature / field_delivery_signature_at /
         captured_via / confirmed_by); cual de los dos aplico se distingue
-        despues con `delivery_type` (isForanea).
+        despues con `delivery_type` (isForanea). En la entrega local la
+        firma viene en `local.signature.signatureDataUrl` (se acepta tambien
+        `file_url`); en transito, en `transit.driverSignature.file_url`.
         """
         local_data = delivery_data.get('local') or {}
         transit_data = delivery_data.get('transit') or {}
         supervisor_data = delivery_data.get('supervisorReview') or {}
         final_data = delivery_data.get('finalDelivery') or {}
 
-        signature_data = local_data.get('signature') or transit_data.get('driverSignature') or {}
+        local_signature = local_data.get('signature') or {}
+        signature_data = local_signature or transit_data.get('driverSignature') or {}
+        if local_signature:
+            signature_file = local_signature.get('signatureDataUrl') or local_signature.get('file_url')
+        else:
+            signature_file = signature_data.get('file_url')
         confirmed_at = local_data.get('confirmedAt') or transit_data.get('confirmedAt')
         confirmed_by = local_data.get('confirmedBy') or transit_data.get('confirmedBy')
 
@@ -183,7 +190,7 @@ class Stock(Stock):
             self.f['dispatch_info_by']: delivery_data.get('dispatchInfoSetBy'),
             self.f['delivery_type']: self.format_delivery_type(delivery_data.get('isForanea')),
 
-            self.f['field_delivery_signature']: signature_data.get('file_url', []),
+            self.f['field_delivery_signature']: signature_file or [],
             self.f['field_delivery_signature_at']: self.format_fecha_evento(signature_data.get('capturedAt')),
             self.f['captured_via']: signature_data.get('capturedVia'),
             self.f['confirmed_by']: confirmed_by,
