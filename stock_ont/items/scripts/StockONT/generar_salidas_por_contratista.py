@@ -18,31 +18,16 @@ class Stock(Stock):
         # sin depender de que el payload de entrada lo haya mandado.
         self.material_estimado.data['tipo_reporte'] = 'vale_por_contratista'
 
-        # Pueden generar las salidas por contratista: admins (siga_admin_groups),
-        # national_admin, WH Manager y WH Admin Assistant. Los WH Operator no.
-        # Los WH Manager y asistentes administrativos solo desde su almacen
-        self.map_wh_role_location = {
-            'wh_manager_puebla': 'PCI Puebla',
-            'wh_manager_camarones': 'Camarones',
-            'wh_admin_assistant_puebla': 'PCI Puebla',
-            'wh_admin_assistant_camarones': 'Camarones',
-        }
         self.user_authorized, self.user_in_group = self.authorized_generar_salidas()
         print(f'--- authorized = {self.user_authorized} in_group = {self.user_in_group}')
 
     def authorized_generar_salidas(self):
-        is_admin, type_admin = self.is_user_admin()
-        if is_admin or type_admin == 'no_user_found':
-            return is_admin, type_admin
-        if self.is_user_national_admin():
-            return True, 'national_admin'
-
-        # Mismo almacen origen que usara consultar_material_estimado() para calcular los vales
-        wh_origen = self.material_estimado.set_source_warehouse_name(self.material_estimado.data.get('almacen_origen'))
-        for role, id_group in self.siga_wh_manager_groups + self.siga_wh_admin_assistant_groups:
-            if self.current_user_id in self._get_users_group(id_group):
-                return wh_origen == self.map_wh_role_location.get(role), role
-
+        """
+        Solo la cuenta siga_materiales puede generar las salidas por
+        contratista; ningun otro usuario ni grupo (admins incluidos).
+        """
+        if self.is_user_siga_materiales():
+            return True, 'siga_materiales'
         return False, ''
 
     def generar_id_salida(self):
