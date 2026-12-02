@@ -95,7 +95,7 @@ if __name__ == "__main__":
         response = acceso_obj.get_lista_pase(location=location, inActive=inActive, area=area or data.get('caseta'))
     elif option == 'do_out':
         # used
-        response = acceso_obj.do_out(qr_code, location, area, gafete_id, record_id)
+        response = acceso_obj.do_out(qr_code, location, area, gafete_id, record_id, comentarios=data.get('comentarios', []))
     elif option == 'do_access':
         # used
         response = acceso_obj.do_access(qr_code, location, area, data)
