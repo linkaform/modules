@@ -67,7 +67,7 @@ class Stock(Stock):
         """
         if is_foranea is None:
             return None
-        return 'foránea' if is_foranea else 'local'
+        return 'foranea' if is_foranea else 'local'
 
     def _build_stage_row(self, stage, name_stage, data_stage):
         """

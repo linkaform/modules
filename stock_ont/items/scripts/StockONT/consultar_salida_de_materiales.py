@@ -35,7 +35,7 @@ class Stock(Stock):
     def _unformat_delivery_type(self, val):
         """Inversa de format_delivery_type()."""
         val = self.unlist(val)
-        if val == 'foránea':
+        if val in ('foranea', 'foránea'):
             return True
         if val == 'local':
             return False
