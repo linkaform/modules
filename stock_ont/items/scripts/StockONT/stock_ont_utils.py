@@ -669,8 +669,14 @@ class Stock(Stock):
         if not record:
             return None
 
-        row = record[0]
+        return self._format_catalog_row(record[0], filter_field, field_map, rdOnly_fields, field_as_select)
 
+    def _format_catalog_row(self, row, filter_field, field_map, rdOnly_fields=True, field_as_select=[]):
+        """
+        Da el formato de _find_catalog_record() a una fila ya leida del
+        catalogo (solo los campos de `field_map`, con los no filtrados como
+        lista si rdOnly_fields).
+        """
         data_catalog_found = {}
         for key, field_id in field_map.items():
             value = self.unlist( row.get(field_id) )
@@ -699,13 +705,49 @@ class Stock(Stock):
             field_map['capturar_serie'] = self.f['capture_num_serie']
             field_map['tipo_material'] = self.f['tipo_material']
 
-        return self._find_catalog_record(
-            self.CATALOG_ID_SKU,
-            self.f['field_sku'],
-            sku,
-            field_map,
-            field_as_select=field_as_select
-        )
+        # Un mismo sku se resuelve varias veces por ejecucion (desglose, traspaso,
+        # Vale): se guarda la fila cruda y solo se le da formato en cada llamada.
+        cache = self._get_sku_catalog_cache()
+        if sku not in cache:
+            mango_query = {
+                "selector": {"answers": {self.f['field_sku']: {"$eq": sku}}},
+                "limit": 1,
+                "skip": 0,
+            }
+            records = self.lkf_api.search_catalog(self.CATALOG_ID_SKU, mango_query, jwt_settings_key='APIKEY_JWT_KEY')
+            cache[sku] = records[0] if records else None
+
+        row = cache[sku]
+        if not row:
+            return None
+        return self._format_catalog_row(row, self.f['field_sku'], field_map, field_as_select=field_as_select)
+
+    def _get_sku_catalog_cache(self):
+        if not hasattr(self, '_sku_catalog_rows'):
+            self._sku_catalog_rows = {}
+        return self._sku_catalog_rows
+
+    def prefetch_material_catalog(self, skus):
+        """
+        Carga en una sola consulta ($in) las filas del catalogo de productos
+        de los skus indicados, para que find_material_catalog_sku() no haga
+        una peticion por sku. Los skus que no regrese la consulta no se
+        cachean: find_material_catalog_sku() los busca uno a uno como antes.
+        """
+        cache = self._get_sku_catalog_cache()
+        pending = list({sku for sku in skus if sku and sku not in cache})
+        if not pending:
+            return
+
+        mango_query = {
+            "selector": {"answers": {self.f['field_sku']: {"$in": pending}}},
+            "limit": len(pending) * 5,
+            "skip": 0,
+        }
+        records = self.lkf_api.search_catalog(self.CATALOG_ID_SKU, mango_query, jwt_settings_key='APIKEY_JWT_KEY') or []
+        for row in records:
+            # setdefault: si hay filas duplicadas se queda la primera, como el limit 1.
+            cache.setdefault(self.unlist(row.get(self.f['field_sku'])), row)
 
     def get_product_code_by_skus(self, skus):
         """

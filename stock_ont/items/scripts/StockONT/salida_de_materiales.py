@@ -125,7 +125,12 @@ class Stock(Stock):
 
         return grp_materiales, grp_boxes, grp_pallets, grp_series
 
-    def build_answers_recipient(self, recipient_data):
+    def build_answers_recipient(self, recipient_data, saved_answers=None):
+        """
+        `saved_answers` (answers del registro ya guardado, al editar): si el
+        finalContratista es el mismo que el guardado, se reusa su objeto de
+        catalogo en lugar de volver a consultarlo.
+        """
         answers_recipient = {
             self.f['recipient_type']: recipient_data.get('type'),
             self.f['field_supervisor']: recipient_data.get('name') or '',
@@ -140,7 +145,11 @@ class Stock(Stock):
                 self.stk.WH.f['warehouse_location_dest']: recipient_data.get('finalLocation') or 'Almacen Fibra',
             }
 
-            info_contratistas_1_0 = self.find_contratista_catalog(final_contratista)
+            saved_contratista = (saved_answers or {}).get(self.f['obj_catalog_contratistas']) or {}
+            if self.unlist(saved_contratista.get(self.f['field_nombre_contratista'])) == final_contratista:
+                info_contratistas_1_0 = saved_contratista
+            else:
+                info_contratistas_1_0 = self.find_contratista_catalog(final_contratista)
             # print(f"+++ info_contratistas_1_0 = {info_contratistas_1_0}")
             if info_contratistas_1_0:
                 answers_recipient[self.f['obj_catalog_contratistas']] = info_contratistas_1_0
@@ -219,13 +228,33 @@ class Stock(Stock):
             self.f['field_vale_num_instalaciones']: calculation_data.get('instalacionesCount'),
         }
 
-    def build_answers_salida(self):
+    def get_origin_warehouse(self, saved_answers=None):
+        """
+        Objeto de catalogo del almacen origen (originWarehouse). Al editar, si
+        es el mismo location ya guardado en `saved_answers`, se reusa sin
+        consultar el catalogo.
+        """
+        origin_warehouse = self.data.get('originWarehouse')
+        saved_wh = (saved_answers or {}).get(self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID) or {}
+        if origin_warehouse and self.unlist(saved_wh.get(self.stk.WH.f['warehouse_location'])) == origin_warehouse:
+            return saved_wh
+        return self.find_warehouse_location_catalog(origin_warehouse)
+
+    def build_answers_salida(self, saved_answers=None):
+        """
+        Args:
+            saved_answers (dict | None): answers del registro guardado, solo al
+                editar (actualizar_salida_de_materiales.py), para reusar los
+                objetos de catalogo que no cambiaron.
+        """
         materiales_data = self.data.get('items', [])
+        # Un solo search_catalog para todos los skus (desglose, traspaso y Vale).
+        self.prefetch_material_catalog([item.get('sku') for item in materiales_data])
         grp_materiales, grp_boxes, grp_pallets, grp_series = self.build_grp_materiales_salida(materiales_data)
 
         answers_salida = {
             self.f['field_status_transferencia']: self.map_salida_stages.get(self.data.get('stage')),
-            self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID: self.find_warehouse_location_catalog(self.data.get('originWarehouse')),
+            self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID: self.get_origin_warehouse(saved_answers),
             self.bitacora_transportista_fields['grupo_desglose_empaque']: grp_materiales,
             self.f['field_grp_tarimas']: self.build_grp_tarimas(grp_pallets),
             self.f['field_grp_boxes']: grp_boxes,
@@ -233,7 +262,7 @@ class Stock(Stock):
             self.f['field_grp_bitacora']: self.build_grp_bitacora(self.data.get('events', [])),
             self.f['field_grp_stages']: self.build_grp_stages(),
         }
-        answers_salida.update(self.build_answers_recipient(self.data.get('recipient', {}) or {}))
+        answers_salida.update(self.build_answers_recipient(self.data.get('recipient', {}) or {}, saved_answers))
         answers_salida.update(self.build_answers_delivery(self.data.get('delivery', {}) or {}))
         answers_salida.update(self.build_answers_calculation(self.data.get('calculation')))
 

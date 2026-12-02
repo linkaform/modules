@@ -46,21 +46,29 @@ class Stock(Stock):
             'wh_admin_assistant_camarones': 'Camarones',
         }
 
-    def get_salida_role(self):
+    def get_salida_role(self, allowed_roles=None):
         """
-        Rol de SIGA del usuario: primero los de administracion (ver
-        is_user_admin) y despues los grupos de WH.
+        Rol de SIGA del usuario: primero los de administracion (mismo orden
+        que is_user_admin), luego national_admin y despues los grupos de WH.
+        Cada grupo es un GET a la API, asi que con `allowed_roles` se deja de
+        consultar en cuanto ninguno de los grupos restantes daria permiso: el
+        resultado (permitido o no) es el mismo que revisando todos.
 
         Returns:
-            str: rol, 'no_user_found' sin jwt valido, o '' si no esta en ningun grupo.
+            str | None: rol, 'no_user_found' sin jwt valido, '' si no esta en
+                ningun grupo, o None si se corto porque ya no podia tener un
+                rol de `allowed_roles`.
         """
-        is_admin, type_admin = self.is_user_admin()
-        if is_admin or type_admin == 'no_user_found':
-            return type_admin
-        if self.is_user_national_admin():
-            return 'national_admin'
+        if not self.current_user_id:
+            return 'no_user_found'
 
-        for role, id_group in self.siga_wh_operator_groups + self.siga_wh_manager_groups + self.siga_wh_admin_assistant_groups:
+        ordered_groups = self.siga_admin_groups \
+            + [('national_admin', self.id_group_national_admin)] \
+            + self.siga_wh_operator_groups + self.siga_wh_manager_groups + self.siga_wh_admin_assistant_groups
+
+        for idx, (role, id_group) in enumerate(ordered_groups):
+            if allowed_roles is not None and not any(r in allowed_roles for r, _ in ordered_groups[idx:]):
+                return None
             if self.current_user_id in self._get_users_group(id_group):
                 return role
 
@@ -79,16 +87,20 @@ class Stock(Stock):
         Returns:
             dict | None: respuesta 403 si no tiene permiso, None si pasa.
         """
-        role = self.get_salida_role()
+        stage = self.data.get('stage')
+        action = self.map_salida_stage_action.get(stage)
+        action_roles = self.map_salida_action_roles[action] if action else ()
+
+        role = self.get_salida_role(allowed_roles=self.salida_full_access_roles + action_roles)
         if role in self.salida_full_access_roles:
             return None
 
-        stage = self.data.get('stage')
-        action = self.map_salida_stage_action.get(stage)
-        if not action or role not in self.map_salida_action_roles[action]:
+        if role not in action_roles:
+            # role None: se corto la busqueda de grupos, no tiene un rol con permiso.
+            desc_role = f"El rol '{role}'" if role is not None else "El usuario"
             return {
                 'status_code': 403,
-                'msg': f"El rol '{role}' no puede pasar Salidas de Material a '{stage}'"
+                'msg': f"{desc_role} no puede pasar Salidas de Material a '{stage}'"
             }
 
         # Todos los permisos de Salidas se validan contra el almacen origen:
@@ -328,13 +340,13 @@ class Stock(Stock):
         metadata['folio'] = self.get_next_folio_vale()
         return self.lkf_api.post_forms_answers(metadata, jwt_settings_key='JWT_ADMIN')
 
-    def set_folio_vale_en_salida(self, folio_query, folio_vale):
+    def set_folio_vale_en_salida(self, record_id, folio_vale):
         """
-        Guarda el folio del Vale generado directo en Mongo (mismo query que
-        get_record_by_folio), para no hacer un segundo patch_record de la Salida.
+        Guarda el folio del Vale generado directo en Mongo (por _id del
+        registro), para no hacer un segundo patch_record de la Salida.
         """
         return self.cr.update_one(
-            {'folio': folio_query, 'form_id': self.FORM_ID_SALIDAS, 'deleted_at': {'$exists': False}},
+            {'_id': record_id},
             {'$set': {f"answers.{self.f['field_salida_folio_vale']}": folio_vale}}
         )
 
@@ -366,7 +378,7 @@ class Stock(Stock):
         existing_stage_rows = original_answers.get(self.f['field_grp_stages']) or []
         existing_status = self.unlist(original_answers.get(self.f['field_status_transferencia']))
 
-        answers_salida = self.build_answers_salida()
+        answers_salida = self.build_answers_salida(saved_answers=original_answers)
         answers_salida[ self.f['field_grp_stages'] ] = self.build_grp_stages_merge(existing_stage_rows)
         self.keep_saved_fields(answers_salida, original_answers)
 
@@ -399,7 +411,7 @@ class Stock(Stock):
                 resp_actualizar['vale_materiales'] = resp_vale
                 if resp_vale.get('status_code') == 201:
                     folio_vale = (resp_vale.get('json') or {}).get('folio')
-                    self.set_folio_vale_en_salida(folio_query, folio_vale)
+                    self.set_folio_vale_en_salida(record['_id'], folio_vale)
                 else:
                     # El traspaso de stock ya se genero y no se revierte: solo se reporta el error.
                     resp_actualizar['error_vale_materiales'] = "Se genero la salida del Stock pero ocurrio un error al crear el Vale de Materiales"
