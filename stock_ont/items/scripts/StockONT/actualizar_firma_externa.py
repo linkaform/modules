@@ -37,21 +37,53 @@ class Stock(Stock):
         })
         return self.lkf_api.patch_record(metadata, record_id=record_id, jwt_settings_key='APIKEY_JWT_KEY')
 
+    def aplicar_firma_externa_salida(self, payload):
+        """
+        Agrega la firma externa recibida al payload de la Salida. Una Salida
+        firmada por un usuario externo se maneja como foranea y la firma se
+        guarda como la de la entrega final (`delivery.finalDelivery`, ver
+        build_answers_delivery en salida_de_materiales.py). Las demas
+        secciones de `delivery` se conservan como venian del registro.
+
+        Args:
+            payload (dict): payload de la Salida (se modifica).
+        """
+        signature_data = self.data.get('signature') or {}
+        captured_at = self.data.get('capturedAt')
+
+        delivery = payload.get('delivery') or {}
+        delivery['isForanea'] = True
+        delivery['finalDelivery'] = {
+            'signature': {
+                'file_url': signature_data.get('file_url'),
+                'capturedAt': captured_at,
+                'capturedVia': signature_data.get('capturedVia') or self.data.get('capturedVia'),
+            },
+            'confirmedAt': captured_at,
+            'confirmedBy': self.data.get('signedBy'),
+        }
+        payload['delivery'] = delivery
+
     def entregar_registro_padre(self, folio, tipo_operacion):
         """
         Pasa la Salida a 'delivered' o la Transferencia a 'stock_available'
         reusando el mismo flujo que usa el front: la consulta arma el payload
-        y actualizar_*_materiales() lo guarda, generando el traspaso de stock
-        (y el Vale de Materiales en Salidas). La validacion de rol se omite
-        porque quien firma es un usuario externo.
+        y actualizar_*_materiales() lo guarda. En Transferencias eso genera
+        el traspaso de stock; en Salidas solo se actualiza el registro (con
+        la firma externa como entrega final foranea, ver
+        aplicar_firma_externa_salida) y el traspaso y el Vale de Materiales
+        los genera el workflow de la forma de Salidas
+        (procesar_salida_entregada.py). La validacion de rol se omite porque
+        quien firma es un usuario externo.
 
         Args:
             folio (str): folio del registro padre.
             tipo_operacion (str): 'transferencia' o 'salida'.
 
         Returns:
-            dict | None: respuesta de actualizar_*_materiales(), o None si el
-            registro ya estaba en el estatus final.
+            dict | None: respuesta de actualizar_*_materiales(), o None si la
+            Transferencia ya estaba en el estatus final. Una Salida ya
+            entregada se guarda igual, para que quede la firma.
         """
         if tipo_operacion == 'salida':
             import consultar_salida_de_materiales as consulta_mod
@@ -69,12 +101,15 @@ class Stock(Stock):
         payload = consulta_obj.consultar_salida_materiales() if tipo_operacion == 'salida' \
             else consulta_obj.consultar_transferencia_materiales()
 
-        if payload.get('stage') == stage_final:
+        if payload.get('stage') == stage_final and tipo_operacion != 'salida':
             return None
 
         payload['stage'] = stage_final
         # La firma externa ya existe; no se vuelve a solicitar.
         payload.pop('requestExternalSignature', None)
+
+        if tipo_operacion == 'salida':
+            self.aplicar_firma_externa_salida(payload)
 
         actualizar_obj = actualizar_mod.Stock(self.settings, sys_argv=self.sys_argv, use_api=self.use_api)
         actualizar_obj.data = payload
@@ -93,8 +128,9 @@ class Stock(Stock):
         `capturedAt` (fecha de la firma) y `signedBy` (nombre de quien firma),
         y guarda la firma en el registro de Firmas de Usuarios Externos que
         siga pendiente, marcandolo como firmado. Antes pasa el registro padre
-        a su estatus final (ver entregar_registro_padre); si eso falla, la
-        firma no se marca como firmada.
+        a su estatus final (ver entregar_registro_padre); en Salidas la firma
+        se guarda tambien en el registro como entrega final foranea. Si eso
+        falla, la firma no se marca como firmada.
         """
         folio = self.data.get('folio')
         tipo_operacion = self.data.get('operationType')
@@ -112,6 +148,7 @@ class Stock(Stock):
             self.LKFException({'title': 'Firma registrada', 'msg': f"La firma externa de {tipo_operacion} con folio '{folio}' ya esta firmada", 'status_code': 400})
 
         resp_entrega = self.entregar_registro_padre(folio, tipo_operacion)
+        print(f"+++ resp_entrega ({tipo_operacion} {folio}) =", simplejson.dumps(resp_entrega, default=str))
         if resp_entrega and (resp_entrega.get('status_code') or 0) >= 400:
             resp_entrega.setdefault('error', f"No se pudo pasar la {tipo_operacion} con folio '{folio}' a su estatus final; la firma no se guardo")
             return resp_entrega

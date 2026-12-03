@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import sys
-from copy import deepcopy
 from salida_de_materiales import Stock
 from account_settings import *
 
@@ -196,160 +195,6 @@ class Stock(Stock):
             if field_id not in answers_salida and field_id in original_answers:
                 answers_salida[field_id] = original_answers[field_id]
 
-    def build_answers_stock_one_many_one(self, answers_salida):
-        """
-        Arma las respuestas para el nuevo registro de salida en
-        STOCK_ONE_MANY_ONE. El almacen origen y el destino (el del
-        finalContratista, ver build_answers_recipient) se toman de las
-        respuestas ya armadas de la Salida, para no volver a consultar los
-        catalogos; los items salen de self.data.
-
-        Args:
-            answers_salida (dict): respuestas ya armadas de la Salida.
-
-        Returns:
-            dict: respuestas {field_id: valor} para STOCK_ONE_MANY_ONE, sin
-                `move_group` (lo arma post_stock_one_many_one_split).
-        """
-        return {
-            self.f['fecha_recepcion']: self.today_str(date_format='datetime'),
-            self.f['stock_status']: 'to_do',
-            self.f['stock_move_comments']: f"Salida entregada - Salida de Material {self.data.get('folio')}",
-            self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID),
-            self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID),
-        }
-
-    def generar_traspaso_stock_one_many_one(self, answers_salida):
-        answers_stock_one_many_one = self.build_answers_stock_one_many_one(answers_salida)
-        return self.post_stock_one_many_one_split(answers_stock_one_many_one, {
-            "process": "Salida de Material",
-            "action": "Generar Salida por Entrega de Material",
-            "script": "actualizar_salida_de_materiales.py",
-            "function": "actualizar_salida_materiales",
-        })
-
-    def build_grp_materiales_vale(self):
-        """
-        Arma el grupo repetitivo de materiales del Vale de Materiales: una
-        fila por sku con la cantidad entregada (misma regla que el traspaso,
-        ver get_delivered_quantity). Se omiten los items sin cantidad entregada.
-
-        Returns:
-            list[dict]: filas para el campo self.f['field_vale_grp_materiales'].
-        """
-        materiales_by_sku = {}
-        for item in self.data.get('items', []):
-            sku = item.get('sku')
-            cantidad = self.get_delivered_quantity(item)
-            if not cantidad:
-                continue
-
-            if sku not in materiales_by_sku:
-                info_catalog_sku = self.find_material_catalog_sku(sku, field_as_select=[self.f['field_product_code']])
-                if not info_catalog_sku:
-                    print(f"ADVERTENCIA: no se encontro el sku '{sku}' en el catalogo")
-                    continue
-
-                materiales_by_sku[sku] = {
-                    self.f['obj_vale_sku']: {
-                        self.f['field_product_code']: info_catalog_sku.get(self.f['field_product_code']),
-                        self.f['field_sku']: info_catalog_sku.get(self.f['field_sku']),
-                        self.f['field_product_name']: info_catalog_sku.get(self.f['field_product_name']),
-                        self.f['tipo_material']: info_catalog_sku.get(self.f['tipo_material']),
-                        self.f['field_unidad_medida']: info_catalog_sku.get(self.f['field_unidad_medida']),
-                    },
-                    self.f['field_vale_cantidad']: 0,
-                }
-
-            materiales_by_sku[sku][self.f['field_vale_cantidad']] += cantidad
-
-        return list(materiales_by_sku.values())
-
-    def build_answers_vale_materiales(self, answers_salida):
-        """
-        Arma las respuestas del Vale de Materiales a partir de las respuestas
-        ya armadas de la Salida: contratista y almacenes (se copia el contenido
-        con los ids de grupo del Vale, los campos internos son los mismos) y
-        los datos del calculo (periodo/areas/tecnologias/No. Instalaciones,
-        mismo id en ambas formas, ver keep_saved_fields).
-
-        Args:
-            answers_salida (dict): respuestas ya armadas de la Salida.
-
-        Returns:
-            dict: respuestas {field_id: valor} para FORM_ID_VALES_MATERIALES.
-        """
-        answers_vale = {
-            self.f['field_vale_fecha_corte']: self.today_str(),
-            self.f['obj_vale_contratista']: answers_salida.get(self.f['obj_catalog_contratistas']),
-            self.f['obj_vale_wh_origen']: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_OBJ_ID),
-            self.f['obj_vale_wh_destino']: answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID),
-            self.f['field_vale_grp_materiales']: self.build_grp_materiales_vale(),
-        }
-        for field_key in ('field_vale_periodo', 'field_vale_area', 'field_vale_tecnologia', 'field_vale_num_instalaciones'):
-            answers_vale[self.f[field_key]] = answers_salida.get(self.f[field_key])
-
-        return answers_vale
-
-    def get_next_folio_vale(self):
-        """
-        Siguiente folio del Vale de Materiales: ultimo folio numerico + 1 a 8
-        digitos (mismo criterio que get_last_record_vale() en
-        infosync_scripts/PCI/crear_vales_de_materiales.py). Los Vales viven en
-        la BD de Admin (1259), por eso se consulta con su conexion.
-        """
-        from pci_get_connection_api import CollectionConnection
-        cr_admin = CollectionConnection(
-            1259, self.settings, username=self.ADMIN_USER, api_key=self.ADMIN_APIKEY
-        ).get_collections_connection()
-
-        last_record_vale = cr_admin.find_one(
-            {'form_id': self.FORM_ID_VALES_MATERIALES, 'deleted_at': {'$exists': False}},
-            {'folio': 1},
-            sort=[('created_at', -1)]
-        )
-        try:
-            last_folio = int((last_record_vale or {}).get('folio', 0))
-        except (TypeError, ValueError):
-            last_folio = 0
-        return str(last_folio + 1).zfill(8)
-
-    def crear_vale_materiales(self, answers_salida):
-        """
-        Crea el registro de Vale de Materiales (FORM_ID_VALES_MATERIALES) por
-        la entrega de la Salida.
-
-        Returns:
-            dict: respuesta de `lkf_api.post_forms_answers`.
-        """
-        metadata = self.lkf_api.get_metadata(self.FORM_ID_VALES_MATERIALES, user_id=self.record_user_id)
-        metadata.update({
-            'properties': {
-                "device_properties": {
-                    "system": "Script",
-                    "process": "Salida de Material",
-                    "action": "Crear Vale de Materiales por Entrega de Material",
-                    "script": "actualizar_salida_de_materiales.py",
-                    "module": "stock_ont",
-                    "function": "actualizar_salida_materiales",
-                    "folio_salida": self.data.get('folio'),
-                }
-            },
-            'answers': self.build_answers_vale_materiales(answers_salida),
-        })
-        metadata['folio'] = self.get_next_folio_vale()
-        return self.lkf_api.post_forms_answers(metadata, jwt_settings_key='JWT_ADMIN')
-
-    def set_folio_vale_en_salida(self, record_id, folio_vale):
-        """
-        Guarda el folio del Vale generado directo en Mongo (por _id del
-        registro), para no hacer un segundo patch_record de la Salida.
-        """
-        return self.cr.update_one(
-            {'_id': record_id},
-            {'$set': {f"answers.{self.f['field_salida_folio_vale']}": folio_vale}}
-        )
-
     def actualizar_salida_materiales(self):
         """
         Recibe en self.data el `id` (folio) del registro a editar (mas el
@@ -358,7 +203,9 @@ class Stock(Stock):
         `stage` y el almacen origen se reemplazan por completo con lo que
         venga en self.data; las fases (calculation/authorization/preparation)
         se conservan y solo se agrega/actualiza la(s) que vengan en este
-        payload (ver build_grp_stages_merge).
+        payload (ver build_grp_stages_merge). Al pasar a entregado, el
+        traspaso de stock y el Vale los genera el workflow
+        procesar_salida_entregada.py.
         """
         folio = self.data.get('folio')
         if not folio:
@@ -369,8 +216,7 @@ class Stock(Stock):
         if not record:
             self.LKFException(f"No se encontro ninguna Salida de Material con folio '{folio}'")
 
-        # Copia de los answers antes del patch, para restaurarlos si falla el traspaso.
-        original_answers = deepcopy(record.get('answers', {}))
+        original_answers = record.get('answers', {})
 
         resp_permiso = self.validate_salida_permission(original_answers)
         if resp_permiso:
@@ -382,39 +228,20 @@ class Stock(Stock):
         answers_salida[ self.f['field_grp_stages'] ] = self.build_grp_stages_merge(existing_stage_rows)
         self.keep_saved_fields(answers_salida, original_answers)
 
-        # Solo se genera el traspaso cuando la Salida pasa a entregado, para no
-        # duplicar el movimiento de stock si se vuelve a editar ya entregada.
+        # El traspaso de stock y el Vale de Materiales los genera el workflow
+        # de la forma de Salidas (procesar_salida_entregada.py) al guardarse
+        # entregada. Aqui solo se valida que tenga almacen destino para que
+        # el workflow pueda generar el traspaso.
         status_entregado = self.map_salida_stages['delivered']
-        generar_traspaso = answers_salida[ self.f['field_status_transferencia'] ] == status_entregado \
+        pasa_a_entregado = answers_salida[ self.f['field_status_transferencia'] ] == status_entregado \
             and existing_status != status_entregado
-
-        if generar_traspaso and not answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID):
+        if pasa_a_entregado and not answers_salida.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID):
             self.LKFException(
                 f"No se encontro el almacen destino del contratista '{(self.data.get('recipient') or {}).get('finalContratista')}', "
                 "no se puede generar el traspaso de la Salida de Material"
             )
 
         resp_actualizar = self.patch_salida_materiales(record['_id'], answers_salida)
-
-        if generar_traspaso:
-            resp_stock = self.generar_traspaso_stock_one_many_one(answers_salida)
-            resp_actualizar['stock_one_many_one'] = resp_stock
-            if resp_stock.get('status_code') != 201:
-                self.patch_salida_materiales(record['_id'], original_answers)
-                resp_actualizar['status_code'] = 400
-                resp_actualizar['error'] = "Ocurrio un error al generar la salida del Stock"
-                return resp_actualizar
-
-            # El folio guardado evita duplicar el Vale si se reprocesa la entrega.
-            if not answers_salida.get(self.f['field_salida_folio_vale']):
-                resp_vale = self.crear_vale_materiales(answers_salida)
-                resp_actualizar['vale_materiales'] = resp_vale
-                if resp_vale.get('status_code') == 201:
-                    folio_vale = (resp_vale.get('json') or {}).get('folio')
-                    self.set_folio_vale_en_salida(record['_id'], folio_vale)
-                else:
-                    # El traspaso de stock ya se genero y no se revierte: solo se reporta el error.
-                    resp_actualizar['error_vale_materiales'] = "Se genero la salida del Stock pero ocurrio un error al crear el Vale de Materiales"
 
         if self.data.get('requestExternalSignature'):
             resp_firma = self.create_record_firma_externa(record.get('folio'), 'salida', 'actualizar_salida_de_materiales.py')
