@@ -296,8 +296,9 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
         # Cards metrics
         cards_fallas = 0
         cards_aciertos = 0
-        cards_grades = []
-        
+        # Fallas por inspeccion (Milenium ya no usa calificacion, solo fallas)
+        fallas_por_inspeccion = []
+
         # Flaws metrics
         fallas_by_hotel = {}  # {hotel: Counter}
         fallas_totales = Counter()
@@ -323,9 +324,7 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             # 2. Cards
             cards_fallas += detalle.get('fallas', 0)
             cards_aciertos += detalle.get('aciertos', 0)
-            grade = detalle.get('grade')
-            if grade is not None:
-                cards_grades.append(grade)
+            fallas_por_inspeccion.append(detalle.get('fallas', 0))
 
             # 3. Fallas
             hotel = insp.get('hotel', 'N/A')
@@ -343,26 +342,23 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             if key not in rankings_grouped:
                 rankings_grouped[key] = {
                     '_id': {'hotel': hotel, 'habitacion': habitacion},
-                    'grades': [],
                     'fallas': [],
-                    # 'max_points': [], 'obtained_points': [], 'aciertos': [], 'total_inspecciones': 0 # not strictly needed for final min/max logic but kept if useful
                 }
-            rankings_grouped[key]['grades'].append(detalle.get('grade', 0))
             rankings_grouped[key]['fallas'].append(detalle.get('fallas', 0))
 
         # Finalize Cards
-        grade_max = max(cards_grades) if cards_grades else 0
-        grade_min = min(cards_grades) if cards_grades else 0
-        grade_avg = round(sum(cards_grades) / len(cards_grades), 4) if cards_grades else 0
-        
+        fallas_max = max(fallas_por_inspeccion) if fallas_por_inspeccion else 0
+        fallas_min = min(fallas_por_inspeccion) if fallas_por_inspeccion else 0
+        fallas_avg = round(sum(fallas_por_inspeccion) / len(fallas_por_inspeccion), 2) if fallas_por_inspeccion else 0
+
         cards_result = {
             'habitaciones_remodeladas': total_habitaciones_remodeladas, # reusing this count
             'inspecciones_realizadas': len(habitaciones_inspeccionadas),
             'total_fallas': cards_fallas,
             'total_aciertos': cards_aciertos,
-            'grade_max': grade_max,
-            'grade_min': grade_min,
-            'grade_avg': grade_avg
+            'fallas_max': fallas_max,
+            'fallas_min': fallas_min,
+            'fallas_avg': fallas_avg
         }
 
         # Finalize Fallas
@@ -394,8 +390,8 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
         if not rankings_list:
             mejor = peor = None
         else:
-            # Original logic: max of max grades
-            mejor = max(rankings_list, key=lambda x: max(x['grades']) if x['grades'] else 0)
+            # Mejor = la habitacion cuya mejor inspeccion tuvo menos fallas
+            mejor = min(rankings_list, key=lambda x: min(x['fallas']) if x['fallas'] else 0)
             # Original logic: max of max fallas
             peor = max(rankings_list, key=lambda x: max(x['fallas']) if x['fallas'] else 0)
 
@@ -604,34 +600,21 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             {'$match': match_query},
             {
                 "$lookup": {
-                    "from": "voucher",
-                    "let": { "vid": { "$toObjectId": "$voucher_id" } },
-                    "pipeline": [
-                        { "$match": { "$expr": { "$eq": [ "$_id", "$$vid" ] } } },
-                        { "$project": { "_id": 0, "max_points": "$grading.max_points" } }
-                    ],
-                    "as": "voucherInfo"
+                    "from": "inspeccion_hoteleria",
+                    "localField": "_id",
+                    "foreignField": "_id",
+                    "as": "inspeccion"
                 }
             },
             {
                 "$unwind": {
-                    "path": "$voucherInfo",
+                    "path": "$inspeccion",
                     "preserveNullAndEmptyArrays": False
                 }
             },
             {
-                "$match": {
-                    "points": { "$type": "double" }
-                }
-            },
-            {
                 "$addFields": {
-                    "calificacion": {
-                        "$multiply": [
-                            { "$divide": [ "$points", "$voucherInfo.max_points" ] },
-                            100
-                        ]
-                    }
+                    "fallas": { "$ifNull": [ "$inspeccion.fallas", 0 ] }
                 }
             },
             {
@@ -670,9 +653,9 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
                         "anio": "$_anio",
                         "cuatrimestre": "$_cuatrimestre"
                     },
-                    "maxCalif": { "$max": "$calificacion" },
-                    "minCalif": { "$min": "$calificacion" },
-                    "avgCalif": { "$avg": "$calificacion" }
+                    "maxFallas": { "$max": "$fallas" },
+                    "minFallas": { "$min": "$fallas" },
+                    "avgFallas": { "$avg": "$fallas" }
                 }
             },
             {
@@ -681,9 +664,9 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
                     "form_id": "$_id.form_id",
                     "anio": "$_id.anio",
                     "cuatrimestre": "$_id.cuatrimestre",
-                    "max": { "$round": [ "$maxCalif", 2 ] },
-                    "min": { "$round": [ "$minCalif", 2 ] },
-                    "promedio": { "$round": [ "$avgCalif", 2 ] }
+                    "max": "$maxFallas",
+                    "min": "$minFallas",
+                    "promedio": { "$round": [ "$avgFallas", 2 ] }
                 }
             }
         ]
@@ -1051,7 +1034,6 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
                 'habitacion': doc.get('habitacion'),
                 'hotel': doc.get('hotel'),
                 'nombre_camarista': doc.get('nombre_camarista'),
-                'grade': inspeccion.get('grade', 0),
                 'total_aciertos': inspeccion.get('aciertos', 0),
                 'total_fallas': inspeccion.get('fallas', 0),
                 'created_at': fecha_str
@@ -1306,7 +1288,6 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
                 'habitacion_remodelada': {"$ifNull": [f"$answers.{self.f['habitacion_remodelada']}", "No"]},
                 'status_auditoria': f"$answers.{self.f['status_auditoria']}",
                 'created_at': '$created_at',
-                'points': '$points',
             }},
             {
                 '$lookup': {
@@ -1329,14 +1310,6 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             }
         ]
         result = list(self.cr.aggregate(query))
-        # Calificacion = puntos nativos de la forma / puntos maximos, mismo
-        # criterio que el PDF (las preguntas con N/A dan sus puntos segun la
-        # configuracion de la forma). Se guarda como fraccion sin redondear.
-        for insp in result:
-            detalle = insp.get('inspeccion')
-            max_points = (detalle or {}).get('max_points')
-            if detalle and insp.get('points') is not None and max_points:
-                detalle['grade'] = round(insp['points'] / max_points, 4)
         return result
     
     def get_report(self, anio=None, cuatrimestres=None, hoteles=[]):
@@ -1752,11 +1725,11 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
         # self.get_labels(forms_id_list=forms_id_list)
 
         inspecciones = self.get_inspecciones(forms_id_list=forms_id_list, anio=anio, cuatrimestres=cuatrimestres)
-        calificacion_x_hotel_grafica = self.get_cuatrimestres_by_hotel(hoteles=hoteles, anio=anio, cuatrimestres=[1, 2, 3])
+        fallas_x_hotel_grafica = self.get_cuatrimestres_by_hotel(hoteles=hoteles, anio=anio, cuatrimestres=[1, 2, 3])
         graph_radar = self.get_graph_radar(inspecciones=inspecciones)
 
         report_data = {
-            'calificacion_x_hotel_grafica': calificacion_x_hotel_grafica,
+            'fallas_x_hotel_grafica': fallas_x_hotel_grafica,
             'graph_radar': graph_radar,
         }
         return report_data
