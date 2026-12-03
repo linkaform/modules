@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import sys, simplejson
+from datetime import datetime
 from stock_ont_utils import Stock
 from account_settings import *
 
@@ -37,6 +38,27 @@ class Stock(Stock):
         })
         return self.lkf_api.patch_record(metadata, record_id=record_id, jwt_settings_key='APIKEY_JWT_KEY')
 
+    def fecha_firma(self, captured_at):
+        """
+        Convierte el `capturedAt` ISO en UTC que manda el front
+        ('2026-12-03T17:19:55.502Z') a solo fecha en hora de
+        America/Monterrey ('2026-12-03').
+
+        Args:
+            captured_at (str | None): fecha ISO 8601.
+
+        Returns:
+            str | None: fecha 'YYYY-MM-DD', o el valor original si no se
+            puede interpretar.
+        """
+        if not captured_at or 'T' not in captured_at:
+            return captured_at
+        try:
+            fecha = datetime.fromisoformat(captured_at.replace('Z', '+00:00'))
+        except ValueError:
+            return captured_at.split('T')[0]
+        return self.format_created_at(fecha, str_format='%Y-%m-%d')
+
     def aplicar_firma_externa_salida(self, payload):
         """
         Agrega la firma externa recibida al payload de la Salida. Una Salida
@@ -49,13 +71,18 @@ class Stock(Stock):
             payload (dict): payload de la Salida (se modifica).
         """
         signature_data = self.data.get('signature') or {}
-        captured_at = self.data.get('capturedAt')
+        captured_at = self.fecha_firma(self.data.get('capturedAt'))
 
         delivery = payload.get('delivery') or {}
         delivery['isForanea'] = True
         delivery['finalDelivery'] = {
             'signature': {
-                'file_url': signature_data.get('file_url'),
+                # build_answers_delivery copia `file_url` tal cual al campo de
+                # firma, que espera una lista de archivos [{file_name, file_url}].
+                'file_url': [{
+                    'file_name': signature_data.get('file_name'),
+                    'file_url': signature_data.get('file_url'),
+                }],
                 'capturedAt': captured_at,
                 'capturedVia': signature_data.get('capturedVia') or self.data.get('capturedVia'),
             },
