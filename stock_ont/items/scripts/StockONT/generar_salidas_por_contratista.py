@@ -182,5 +182,15 @@ class Stock(Stock):
 if __name__ == '__main__':
     stock_obj = Stock(settings, sys_argv=sys.argv)
     stock_obj.console_run()
-    resp_generar = stock_obj.generar_salidas_por_contratista()
+    # Proceso deshabilitado temporalmente: solo se registra quien lo ejecuta
+    # y se responde error de autorizacion. Para habilitarlo, descomentar la
+    # linea siguiente y borrar el bloque de abajo.
+    # resp_generar = stock_obj.generar_salidas_por_contratista()
+    user = stock_obj.current_user or {}
+    print(f"--- generar_salidas_por_contratista ejecutado por: user_id={stock_obj.current_user_id} "
+          f"username={user.get('username')} email={user.get('email')}")
+    resp_generar = {
+        'status_code': 403,
+        'msg': 'Usuario no autorizado para generar Salidas de Materiales por contratista'
+    }
     stock_obj.HttpResponse({"data": resp_generar})
