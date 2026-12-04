@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import pytz,threading, random, time, unicodedata, tempfile, os
+import pytz,threading, random, re, time, unicodedata, tempfile, os
 import sys, simplejson, json, pytz, base64, requests
 
 from datetime import datetime, timedelta, date
@@ -388,6 +388,8 @@ class Accesos(Accesos):
             'tipo_remolque': '6a319693884bec802c94fa44',
             'no_referencia_remolque': '6a443aa0f4bede456259a441',
             'num_sello': '6a319693884bec802c94fa45',
+            # Origen del sello esperado de la unidad: ia | logistica | manual.
+            'origen_sello': '6b11c785bcd0f9fcb044ba6f',
             'num_caja_contenedor': '6a319693884bec802c94fa46',
             'placas_de_caja': '6a319693884bec802c94fa47',
             'color_remolque_contenedor': '6a440b059581538d55b3565e',
@@ -793,7 +795,7 @@ class Accesos(Accesos):
             f['telefono_conductor']:    conductor.get('celular') or '',
             f['ayudante']:              conductor.get('acompanante', ''),
             f['num_licencia']:          conductor.get('no_licencia', ''),
-            f['vigencia_licencia']:     conductor.get('vigencia_licencia', ''),
+            f['vigencia_licencia']:     self.normalizar_fecha(conductor.get('vigencia_licencia'), 'vigencia_licencia'),
             f['rfc_conductor']:         conductor.get('rfc', ''),
             f['firma_conductor']:       firma,
             f['proveedor_cliente']:     embarque.get('proveedor_cliente', ''),
@@ -824,6 +826,7 @@ class Accesos(Accesos):
                     # cuando está presente — si no, ambos comparten esta columna.
                     f['num_caja_contenedor']:        item.get('no_contenedor') or item.get('no_caja', ''),
                     f['num_sello']:                  item.get('no_sello', ''),
+                    **self.origen_sello_answer(item),
                     f['placas_de_caja']:             item.get('placas', ''),
                     f['color_remolque_contenedor']:  item.get('color', ''),
                     f['no_referencia_remolque']:     item.get('ref_remolque', ''),
@@ -918,8 +921,20 @@ class Accesos(Accesos):
         resultado = self.format_cr(self.cr.aggregate(query))
         return [r['area'] for r in resultado if r.get('area')]
 
+    ORIGENES_SELLO = ('ia', 'logistica', 'manual')
+
+    def origen_sello_answer(self, item):
+        """{field_id: origen} para una fila del grupo de remolques, o {} si el
+        campo origen_sello aún no existe en la forma o el origen no es válido."""
+        field = self.bitacora_transportista_fields.get('origen_sello')
+        origen = str(item.get('origen_sello') or '').strip().lower()
+        if not field or origen not in self.ORIGENES_SELLO:
+            return {}
+        return {field: origen}
+
     def get_bitac_transportista_record(self, record_id):
         f = self.bitacora_transportista_fields
+        origen_sello_expr = f'$$r.{f["origen_sello"]}' if f.get('origen_sello') else None
         query = [
             {'$match': {
                 'form_id': self.BITACORA_TRANSPORTISTAS,
@@ -1000,6 +1015,7 @@ class Accesos(Accesos):
                         'tipo_remolque': f'$$r.{f["tipo_remolque"]}',
                         'no_referencia_remolque': f'$$r.{f["no_referencia_remolque"]}',
                         'no_sello':      f'$$r.{f["num_sello"]}',
+                        'origen_sello':  origen_sello_expr,
                         'no_caja':       f'$$r.{f["num_caja_contenedor"]}',
                         'placas_caja':   f'$$r.{f["placas_de_caja"]}',
                         'color':         f'$$r.{f["color_remolque_contenedor"]}',
@@ -1347,6 +1363,40 @@ class Accesos(Accesos):
             result['bitacora_id'] = str(bitac['_id']) if bitac else None
         return result
 
+    @staticmethod
+    def normalizar_fecha(valor, campo=''):
+        """
+        Normaliza una fecha a 'YYYY-MM-DD' para un campo tipo fecha de LinkaForm.
+
+        LinkaForm rechaza el registro completo ("Este campo debe ser una
+        fecha") si un campo fecha trae otro formato, y la vigencia de licencia
+        a veces llega como la lee la IA (p. ej. "2034-2034"). Misma regla que
+        normalizarFecha del front (clave10/src/lib/utils.ts):
+          - 'YYYY-MM-DD' (lo que siga a la fecha se ignora) o 'D/M/YYYY' con
+            separador '/', '.' o '-'.
+          - La fecha debe existir (31/02 no sirve).
+        Si no sirve regresa '' y deja log: nunca rechaza el alta. No valida
+        que la fecha esté vencida; eso es solo aviso en el front.
+        """
+        v = str(valor or '').strip()
+        if not v:
+            return ''
+        iso = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', v)
+        dmy = None if iso else re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$', v)
+        if iso:
+            y, m, d = iso.groups()
+        elif dmy:
+            d, m, y = dmy.groups()
+        else:
+            y = m = d = None
+        if y:
+            try:
+                return date(int(y), int(m), int(d)).isoformat()
+            except ValueError:
+                pass
+        print(f'===== log: fecha no valida en {campo or "campo fecha"}: {valor!r}; se guarda vacia')
+        return ''
+
     def update_information_transportista(self, data):
         f = self.pass_fields_transportista
         record_id  = data.get('record_id')
@@ -1364,7 +1414,7 @@ class Accesos(Accesos):
                 f['conductor_nombre']:           conductor.get('nombre', ''),
                 f['conductor_no_licencia']:      conductor.get('licencia', ''),
                 f['conductor_lugar_expedicion']: conductor.get('lugar_expedicion', ''),
-                f['conductor_vigencia']:         conductor.get('vigencia', ''),
+                f['conductor_vigencia']:         self.normalizar_fecha(conductor.get('vigencia'), 'conductor_vigencia'),
                 f['conductor_rfc']:              conductor.get('rfc', ''),
                 f['conductor_foto_licencia']:    [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
@@ -1375,7 +1425,7 @@ class Accesos(Accesos):
                 f['ayudante_nombre']:            ayudante.get('nombre', ''),
                 f['ayudante_no_licencia']:       ayudante.get('licencia', ''),
                 f['ayudante_lugar_expedicion']:  ayudante.get('lugar_expedicion', ''),
-                f['ayudante_vigencia']:          ayudante.get('vigencia', ''),
+                f['ayudante_vigencia']:          self.normalizar_fecha(ayudante.get('vigencia'), 'ayudante_vigencia'),
                 f['ayudante_foto_licencia']:     [{'file_name': foto.get('file_name', ''), 'file_url': foto['file_url']}] if foto.get('file_url') else [],
             })
 
@@ -1467,6 +1517,7 @@ class Accesos(Accesos):
                     # cuando está presente — si no, ambos comparten esta columna.
                     f['num_caja_contenedor']:      item.get('no_contenedor') or item.get('no_caja', ''),
                     f['num_sello']:                item.get('no_sello', ''),
+                    **self.origen_sello_answer(item),
                     f['placas_de_caja']:           item.get('placas', ''),
                     f['color_remolque_contenedor']: item.get('color', ''),
                     f['no_referencia_remolque']:   item.get('ref_remolque', ''),
@@ -1570,6 +1621,7 @@ class Accesos(Accesos):
                     f['tipo_remolque']:             r.get('tipo_remolque', ''),
                     f['num_caja_contenedor']:       r.get('no_caja', ''),
                     f['num_sello']:                 r.get('no_sello', ''),
+                    **self.origen_sello_answer(r),
                     f['placas_de_caja']:            r.get('placas_caja', ''),
                     f['color_remolque_contenedor']: r.get('color', ''),
                     f['no_referencia_remolque']:    r.get('no_referencia_remolque', ''),
