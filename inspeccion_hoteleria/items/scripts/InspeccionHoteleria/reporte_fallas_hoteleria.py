@@ -331,8 +331,11 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             if hotel not in fallas_by_hotel:
                 fallas_by_hotel[hotel] = Counter()
             
-            field_labels = detalle.get('field_label', {})
-            for falla_id, falla_nombre in field_labels.items():
+            # Las fallas ya resueltas por accion correctiva se mueven a
+            # field_label_acciones_correctivas; se cuentan igual para cuadrar con la card
+            field_labels = list((detalle.get('field_label') or {}).values())
+            field_labels += list((detalle.get('field_label_acciones_correctivas') or {}).values())
+            for falla_nombre in field_labels:
                 fallas_by_hotel[hotel][falla_nombre] += 1
                 fallas_totales[falla_nombre] += 1
 
