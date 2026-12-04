@@ -14,7 +14,7 @@ class Accesos(Accesos):
 
     def ocr_equipo(self, image_source,
                    extra_instructions: str = None,
-                   model: str = 'google/gemini-2.5-flash') -> dict:
+                   model: str = 'google/gemini-3.5-flash') -> dict:
         """
         Extrae los datos de una foto de un equipo/herramienta:
         tipo, marca, modelo, número de serie y color.
@@ -99,7 +99,7 @@ class Accesos(Accesos):
 
     def ocr_vehiculo(self, image_source, fields: dict = {},
                      extra_instructions: str = None,
-                     model: str = 'google/gemini-2.5-flash') -> dict:
+                     model: str = 'google/gemini-3.5-flash') -> dict:
         """
         Extrae los datos de una foto de un vehículo:
         tipo, marca, modelo, año estimado, color, placas,
@@ -111,8 +111,8 @@ class Accesos(Accesos):
             extra_instructions:  Instrucciones extra al modelo (opcional).
             model:               Modelo OpenRouter a usar.
                                  Opciones recomendadas:
-                                   'google/gemini-2.5-flash'   ← default, rápido y barato
-                                   'google/gemini-2.5-flash'        ← mejor OCR, más caro
+                                   'google/gemini-3.5-flash'   ← default, rápido y barato
+                                   'google/gemini-3.5-flash'        ← mejor OCR, más caro
                                    'anthropic/claude-haiku-4-5'     ← excelente para placas
 
         Returns:
@@ -210,7 +210,7 @@ class Accesos(Accesos):
 
     def ocr_articulo_concesionado(self, image_source,
                                    extra_instructions: str = None,
-                                   model: str = 'google/gemini-2.5-flash') -> dict:
+                                   model: str = 'google/gemini-3.5-flash') -> dict:
         """
         Identifica un artículo concesionado a partir de su foto. Puede tratarse de:
           - Un artículo genérico identificable a simple vista (guantes, casco, chaleco,
@@ -393,7 +393,7 @@ class Accesos(Accesos):
 
     def ocr_truck(self, image_source: list, fields: dict = {},
                            extra_instructions: str = None,
-                           model: str = 'google/gemini-2.5-flash') -> dict:
+                           model: str = 'google/gemini-3.5-flash') -> dict:
         """
         Extrae los datos de una foto de un paquete para identificar, 
         Proveedor (paqueteria), Remitente, Destinatario.
@@ -551,7 +551,7 @@ class Accesos(Accesos):
 
     def ocr_packing_list(self, image_source,
                           extra_instructions: str = None,
-                          model: str = 'google/gemini-2.5-flash',
+                          model: str = 'google/gemini-3.5-flash',
                           max_tokens: int = 8000) -> dict:
         """
         Procesa una o varias fotos de etiquetas de cartón (una URL o una lista de
@@ -677,7 +677,7 @@ class Accesos(Accesos):
 
     def _ocr_packing_list_carton(self, image_source,
                                  extra_instructions: str = None,
-                                 model: str = 'google/gemini-2.5-flash',
+                                 model: str = 'google/gemini-3.5-flash',
                                  max_tokens: int = 8000) -> dict:
         """
         Extrae los datos de una foto de la etiqueta de un cartón/caja de equipo
