@@ -288,7 +288,7 @@ class Stock(Stock):
         """
         Arma el formato {individual, grouped_by_sku} que espera el Front, a
         partir de una lista de registros ya armados: {folio, originWarehouse,
-        recipient: {type, name, finalContratista}, items: [{sku, name,
+        recipient: {type, name, finalContratista, finalLocation}, items: [{sku, name,
         suggestedQuantity}], stage}. Usado por generar_salidas_por_
         contratista.py (recien creados) y listar_salida_de_materiales.py (ya
         existentes en la BD). `product_code_by_sku` ({sku: product_code})
@@ -347,6 +347,7 @@ class Stock(Stock):
             recipient_type = recipient_data.get('type')
             recipient_name = recipient_data.get('name') or ''
             final_contratista = recipient_data.get('finalContratista')
+            final_location = recipient_data.get('finalLocation')
 
             resultados_individual.append({
                 'folio': folio,
@@ -356,6 +357,7 @@ class Stock(Stock):
                     'recipientType': recipient_type,
                     'name': recipient_name,
                     'finalContratista': final_contratista,
+                    'finalLocation': final_location,
                 },
                 'totalItems': len(registro.get('items', [])),
                 'stage': registro.get('stage'),
@@ -379,6 +381,7 @@ class Stock(Stock):
                     'recipientType': recipient_type,
                     'name': recipient_name,
                     'finalContratista': final_contratista,
+                    'finalLocation': final_location,
                 })
 
         return {

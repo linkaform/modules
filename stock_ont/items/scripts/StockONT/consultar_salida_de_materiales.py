@@ -244,6 +244,7 @@ class Stock(Stock):
         dos catalogos independientes (obj_catalog_contratistas y el
         warehouse-dest via find_by_wh=True), cada uno solo si su busqueda
         encontro coincidencia, asi que se lee con fallback entre ambos.
+        finalLocation es el location del warehouse-dest.
         """
         contratista_1_0 = row.get(self.f['obj_catalog_contratistas']) or {}
         contratista_wh_dest = row.get(self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID) or {}
@@ -255,6 +256,7 @@ class Stock(Stock):
             'type': self.unlist(row.get(self.f['recipient_type'])),
             'name': row.get(self.f['field_supervisor']) or '',
             'finalContratista': final_contratista,
+            'finalLocation': self.unlist(contratista_wh_dest.get(self.stk.WH.f['warehouse_location_dest'])),
         }
 
     def _get_recipient_warehouse(self, row, final_contratista):
