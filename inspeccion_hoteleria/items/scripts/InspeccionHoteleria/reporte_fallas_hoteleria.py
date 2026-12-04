@@ -343,8 +343,12 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
                 rankings_grouped[key] = {
                     '_id': {'hotel': hotel, 'habitacion': habitacion},
                     'fallas': [],
+                    'aciertos': [],
+                    'total_inspecciones': 0,
                 }
             rankings_grouped[key]['fallas'].append(detalle.get('fallas', 0))
+            rankings_grouped[key]['aciertos'].append(detalle.get('aciertos', 0))
+            rankings_grouped[key]['total_inspecciones'] += 1
 
         # Finalize Cards
         fallas_max = max(fallas_por_inspeccion) if fallas_por_inspeccion else 0
