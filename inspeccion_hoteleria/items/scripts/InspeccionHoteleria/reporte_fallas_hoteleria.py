@@ -929,11 +929,8 @@ class Inspeccion_Hoteleria(Inspeccion_Hoteleria):
             inspeccion_id = hab.get('inspeccion_id')
             if inspecciones_dict.get(inspeccion_id):
                 hab['inspeccion_habitacion'] = inspecciones_dict[inspeccion_id]
-                # Fallas de la ultima inspeccion del periodo, para el mapa de calor
-                hab['fallas'] = inspecciones_dict[inspeccion_id].get('fallas', 0)
             else:
                 hab['inspeccion_habitacion'] = None
-                hab['fallas'] = None
 
         habitaciones = self.normalize_types(habitaciones)
         if fallas:
