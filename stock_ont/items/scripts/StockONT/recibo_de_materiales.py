@@ -11,6 +11,7 @@ class Stock(Stock):
     def __init__(self, settings, sys_argv=None, use_api=False):
         super().__init__(settings, sys_argv=sys_argv, use_api=use_api)
         self.data = self.data.get('data')
+        self.load_txt_payload()
         self.provider_name = "Telmex" # Por ahora fijo el nombre del Proveedor
         self.f_bitacora = self.bitacora_transportista_fields
         self.FORM_BITACORA_TRANSPORTISTA_ID = 165688

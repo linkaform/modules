@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import sys, simplejson, random
+import sys, simplejson, random, requests
 from copy import deepcopy
 from pytz import timezone, utc
 
@@ -389,6 +389,30 @@ class Stock(Stock):
             "ENDA Blanca Saldaña Solares",
             "LAT - Carlos Hernández García"
         }
+
+    def load_txt_payload(self):
+        """
+        Cuando hay demasiado material para mandarlo en el payload, el Front
+        manda en `txt_items` la URL de un .txt con un JSON objeto que trae los
+        nodos que faltan (p.ej. {"items": [...]}). Se descarga y sus llaves se
+        mezclan con self.data; si una llave viene en los dos, gana el txt.
+        """
+        if not isinstance(self.data, dict) or not self.data.get('txt_items'):
+            return
+
+        url_txt = self.data.pop('txt_items')
+        try:
+            resp_txt = requests.get(url_txt, timeout=60)
+            resp_txt.raise_for_status()
+            data_txt = simplejson.loads(resp_txt.content.decode('utf-8'))
+        except Exception as e:
+            self.LKFException(f"No se pudo leer el txt de txt_items ({url_txt}): {e}")
+
+        if not isinstance(data_txt, dict):
+            self.LKFException(f"El txt de txt_items no es un objeto JSON ({url_txt})")
+
+        self.data.update(data_txt)
+        print(f"--- txt_items: llaves agregadas = {list(data_txt.keys())}, items = {len(self.data.get('items') or [])}")
 
     def classify_recipient_type(self, nombre_contratista, supervisor=None):
         """

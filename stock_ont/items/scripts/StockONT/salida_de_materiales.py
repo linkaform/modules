@@ -8,6 +8,7 @@ class Stock(Stock):
     def __init__(self, settings, sys_argv=None, use_api=False):
         super().__init__(settings, sys_argv=sys_argv, use_api=use_api)
         self.data = self.data.get('data')
+        self.load_txt_payload()
 
         # Fases que se guardan como filas genericas en field_grp_stages
         # (mismo mecanismo que map_stages en transferencia_de_materiales.py).
