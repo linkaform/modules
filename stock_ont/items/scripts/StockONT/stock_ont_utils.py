@@ -229,6 +229,8 @@ class Stock(Stock):
 
             # Folio del Vale de Materiales generado (solo en la forma de Salida)
             'field_salida_folio_vale': '6ac719fefced217e102d49cd',
+            # Comentarios del proceso de entrega (folios generados o errores)
+            'field_salida_comentarios_entrega': '6b129c2a955c25fb16980a91',
         })
 
         # Esto lo debería jalar de accesos_utils

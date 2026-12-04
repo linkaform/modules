@@ -191,16 +191,54 @@ class Stock(Stock):
         metadata['folio'] = self.get_next_folio_vale()
         return self.lkf_api.post_forms_answers(metadata, jwt_settings_key='JWT_ADMIN')
 
-    def set_folio_vale_en_salida(self, folio_vale):
+    def get_error_response(self, resp):
         """
-        Guarda el folio del Vale generado directo en Mongo (por _id del
-        registro), para no volver a guardar la Salida via API y disparar de
-        nuevo este workflow.
+        Mensaje de error legible de una respuesta de `post_forms_answers`.
         """
-        return self.cr.update_one(
-            {'_id': ObjectId(self.record_id)},
-            {'$set': {f"answers.{self.f['field_salida_folio_vale']}": folio_vale}}
-        )
+        if not resp:
+            return 'Sin respuesta del servidor'
+        resp_json = resp.get('json') or {}
+        if isinstance(resp_json, dict):
+            for key in ('error', 'message', 'msg', 'detail'):
+                if resp_json.get(key):
+                    return f"(status {resp.get('status_code')}) {resp_json.get(key)}"
+        return f"(status {resp.get('status_code')}) {simplejson.dumps(resp_json or resp, default=str)}"
+
+    def build_comentario_registro(self, nombre, resp):
+        """
+        Una linea de comentario por registro creado: el folio si se creo (201)
+        o el error correspondiente.
+        """
+        if resp and resp.get('status_code') == 201:
+            folio = (resp.get('json') or {}).get('folio')
+            return f"{nombre} creado con folio {folio}"
+        return f"Error al crear {nombre}: {self.get_error_response(resp)}"
+
+    def build_comentarios_traspaso(self, resp_stock):
+        """
+        Comentarios de los registros de STOCK_ONE_MANY_ONE que genero
+        post_stock_one_many_one_split: uno por cada producto de ONTs y uno del
+        material.
+        """
+        comentarios = []
+        for resp_ont in resp_stock.get('onts') or []:
+            comentarios.append(self.build_comentario_registro('Traspaso de ONTs', resp_ont))
+        if resp_stock.get('materiales'):
+            comentarios.append(self.build_comentario_registro('Traspaso de material', resp_stock['materiales']))
+        if not comentarios and resp_stock.get('status_code') != 201:
+            comentarios.append(f"Error al generar el traspaso de stock: {self.get_error_response(resp_stock)}")
+        return comentarios
+
+    def update_salida(self, comentarios, folio_vale=None):
+        """
+        Guarda los comentarios del proceso (y el folio del Vale si se genero)
+        directo en Mongo (por _id del registro), para no volver a guardar la
+        Salida via API y disparar de nuevo este workflow.
+        """
+        values = {f"answers.{self.f['field_salida_comentarios_entrega']}": '\n'.join(comentarios)}
+        if folio_vale:
+            values[f"answers.{self.f['field_salida_folio_vale']}"] = folio_vale
+        return self.cr.update_one({'_id': ObjectId(self.record_id)}, {'$set': values})
 
     def procesar_salida_entregada(self):
         """
@@ -229,29 +267,36 @@ class Stock(Stock):
         self.build_data_from_record()
 
         resultado = {}
+        comentarios = []
         if self.existe_traspaso_salida():
             resultado['stock_one_many_one'] = 'El traspaso de esta Salida ya se habia generado'
+            comentarios.append('El traspaso de stock de esta Salida ya se habia generado previamente')
         else:
             resp_stock = self.generar_traspaso_stock_one_many_one(answers_salida)
             resultado['stock_one_many_one'] = resp_stock
+            comentarios.extend(self.build_comentarios_traspaso(resp_stock))
             if resp_stock.get('status_code') != 201:
                 # Sin folio de Vale, el workflow se reintenta en el siguiente guardado.
+                self.update_salida(comentarios)
                 self.LKFException(
                     f"Ocurrio un error al generar la salida del Stock de la Salida {self.folio}: {simplejson.dumps(resp_stock, default=str)}"
                 )
 
         resp_vale = self.crear_vale_materiales(answers_salida)
         resultado['vale_materiales'] = resp_vale
+        comentarios.append(self.build_comentario_registro('Vale de Materiales', resp_vale))
         if resp_vale.get('status_code') != 201:
             # El traspaso ya se genero y no se revierte: solo se reporta el error.
+            self.update_salida(comentarios)
             self.LKFException(
                 f"Se genero la salida del Stock de la Salida {self.folio} pero ocurrio un error al crear "
                 f"el Vale de Materiales: {simplejson.dumps(resp_vale, default=str)}"
             )
 
         folio_vale = (resp_vale.get('json') or {}).get('folio')
-        self.set_folio_vale_en_salida(folio_vale)
+        self.update_salida(comentarios, folio_vale=folio_vale)
         resultado['folio_vale'] = folio_vale
+        resultado['comentarios'] = comentarios
         return resultado
 
 if __name__ == '__main__':
