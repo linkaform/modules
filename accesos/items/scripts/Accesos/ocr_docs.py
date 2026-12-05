@@ -1,5 +1,6 @@
 # coding: utf-8
-import os, re, sys, simplejson
+import os, re, sys, time, simplejson
+from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -549,16 +550,84 @@ class Accesos(Accesos):
     # vienen con valor, para no cambiar la respuesta de las demás etiquetas.
     _PACKING_LIST_EXTRA = ('lote', 'fecha_produccion', 'en_desde', 'en_hasta')
 
+    # Rendimiento de ocr_packing_list (con 20 fotos en serie el request tardaba
+    # 10+ min y el gateway respondía 502):
+    # - Cuántas fotos se procesan a la vez. La mayor parte del tiempo es espera
+    #   de la llamada al modelo. Medido con 25 fotos reales y un modelo simulado
+    #   de 15 s: con 6 hilos alcanzaron 12 en 50 s, con 13 terminaron las 25 en
+    #   ~47 s; con 25 fotos reales y el modelo real, 10 hilos tardaron 47.6 s.
+    #   OpenRouter reserva saldo por cada llamada en curso (max_tokens completo):
+    #   con poco saldo, 10 a la vez pueden dar 402 in_flight_budget (se reintenta).
+    #   Cada hilo puede ocupar ~150 MB en su pico (foto + lectura de barras).
+    _PL_MAX_WORKERS = 10
+    # - Segundos máximos del proceso completo. Al cumplirse se responde 206 con
+    #   lo ya procesado y las fotos faltantes en 'imagenes_pendientes', en vez de
+    #   dejar que el gateway corte el request y se pierda todo.
+    _PL_TIEMPO_LIMITE = 110
+    # - Reintentos por foto cuando la llamada falla (402/429 de OpenRouter por
+    #   llamadas simultáneas, respuesta truncada, timeout de red) o no regresa NS.
+    #   Solo se reintenta si quedan al menos _PL_TIEMPO_MIN_INTENTO segundos antes
+    #   del tiempo límite, esperando _PL_ESPERA_REINTENTO s x número de intento.
+    _PL_INTENTOS = 3
+    _PL_ESPERA_REINTENTO = 2
+    _PL_TIEMPO_MIN_INTENTO = 15
+    # - Lado mayor (px) de las imágenes que se mandan al modelo como data URL.
+    #   Los códigos de barras se leen siempre sobre la foto original: reducirla
+    #   antes hacía que se perdieran barras (hasta 6 de 32 en una foto).
+    _PL_LADO_MAX = 3000
+    # - Tope de píxeles de las versiones ampliadas para leer códigos de barras.
+    #   Sin tope, la lectura intensiva de una foto de 12.8 MP llegaba a ~200 MP y
+    #   tardaba ~9 s; con 64 MP tarda ~1.8 s y lee los mismos códigos.
+    _PL_MPX_BARCODES = 64_000_000
+    # - Lado mayor (px) de cada recorte que se manda al modelo. El modelo reescala
+    #   por dentro, ampliar más solo hace el payload más pesado.
+    _PL_LADO_RECORTE = 2048
+    # - Razonamiento del modelo (parámetro 'reasoning' de OpenRouter). Sin límite,
+    #   gemini-3.5-flash llegaba a gastar 7680 de los 8000 tokens razonando y la
+    #   respuesta salía truncada (y reintentar no lo arreglaba). Con effort 'low'
+    #   la misma foto tarda ~5 s en vez de 25, cuesta ~1/4 y lee las 10 NS, todas
+    #   verificadas con código de barras. None = no mandar el parámetro.
+    _PL_REASONING = {'effort': 'low'}
+    # - Segunda lectura: si después de los códigos de barras quedan NS/MAC sin
+    #   verificar (o unidades que están en el código 2D pero no se leyeron), se
+    #   le vuelven a pedir solo esas unidades al modelo con razonamiento alto, que
+    #   confunde menos 'B'/'8'. Solo se hace si quedan _PL_TIEMPO_MIN_SEGUNDA s.
+    _PL_SEGUNDA_REASONING = {'effort': 'high'}
+    _PL_SEGUNDA_MAX_TOKENS = 16000
+    _PL_TIEMPO_MIN_SEGUNDA = 40
+    # - Duración máxima (s) de la segunda lectura. Si no alcanza, se queda la
+    #   primera lectura con un aviso, en vez de perder la foto completa.
+    _PL_SEGUNDA_TIMEOUT = 45
+    # - Pasada dirigida de códigos de barras para fotos desenfocadas: promedia a
+    #   lo largo de las barras y amplía solo en la dirección que las cruza.
+    #   Combinaciones (largo del promedio px, ampliación, fuerza de nitidez,
+    #   sigma); estas 4 cubren todo lo que leían 36 combinaciones probadas. En
+    #   una foto borrosa leyó 13 códigos donde la lectura normal leía 2.
+    _PL_COMBOS_DIRIGIDA = ((41, 4, 1.5, 1.2), (9, 5, 1, 1.8), (9, 4, 1, 1.2), (9, 4, 1.5, 1.2))
+    # - Nitidez mínima de la foto (ver _nitidez), medida antes de enderezarla.
+    #   Calibrado con 25 fotos reales: la que no dejó leer sus barras dio 1.27;
+    #   una algo desenfocada que sí se leyó completa, 1.53; las nítidas, 2.46 a
+    #   3.83. Con una sola foto borrosa de muestra, conviene revisarlo con más.
+    _PL_NITIDEZ_MIN = 1.4
+
     def ocr_packing_list(self, image_source,
                           extra_instructions: str = None,
                           model: str = 'google/gemini-3.5-flash',
-                          max_tokens: int = 8000) -> dict:
+                          max_tokens: int = 8000,
+                          tiempo_limite: float = None,
+                          max_workers: int = None) -> dict:
         """
         Procesa una o varias fotos de etiquetas de cartón (una URL o una lista de
         URLs). Cada imagen se procesa por separado con _ocr_packing_list_carton y
         sus NS se juntan en una sola lista 'serials'. Si una NS aparece en más de
         una imagen se deja una sola vez y se reporta en el nodo 'duplicados' con
         la observación correspondiente.
+
+        Las imágenes se procesan en paralelo (max_workers, default _PL_MAX_WORKERS),
+        cada una con hasta _PL_INTENTOS intentos si falla, y el proceso completo se
+        corta a los tiempo_limite segundos (default
+        _PL_TIEMPO_LIMITE): las imágenes que no alcanzaron a terminar se regresan
+        en data['imagenes_pendientes'] para volver a mandarlas en otra llamada.
 
         Returns:
             dict con:
@@ -581,19 +650,65 @@ class Accesos(Accesos):
         if not image_source:
             return {'status_code': 400, 'msg': 'Se requiere al menos una imagen'}
 
+        tiempo_limite = tiempo_limite or self._PL_TIEMPO_LIMITE
+        max_workers = max(1, min(max_workers or self._PL_MAX_WORKERS, len(image_source)))
+        deadline = time.monotonic() + tiempo_limite
+
+        # Nitidez de cada foto (url -> valor), la llenan los hilos en cuanto la miden.
+        self._pl_nitidez = {}
+
+        # Cada foto se procesa en su propio hilo; los resultados se juntan después
+        # en el orden original para que la detección de duplicados no cambie.
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        futuros = {
+            executor.submit(self._ocr_packing_list_carton_con_reintentos, url,
+                            extra_instructions=extra_instructions, model=model,
+                            max_tokens=max_tokens, deadline=deadline): idx
+            for idx, url in enumerate(image_source, start=1)
+        }
+        _, sin_terminar = wait(futuros, timeout=max(0, deadline - time.monotonic()))
+        # Las que no empezaron se cancelan; las que van a medias siguen en su hilo
+        # y se descartan (el __main__ termina el proceso sin esperarlas).
+        executor.shutdown(wait=False, cancel_futures=True)
+        if sin_terminar:
+            self._ocr_hilos_pendientes = True
+        resultados = {idx: fut for fut, idx in futuros.items()}
+
         datos = {campo: None for campo in self._PACKING_LIST_HEADER}
         serials, cartones, warnings, correcciones = [], [], [], []
+        pendientes = []  # URLs que no alcanzaron a procesarse en tiempo_limite
         vistos = {}      # sn -> serial (primera aparición)
         duplicados = {}  # sn -> {'sn', 'imagenes'} (nombres de archivo)
 
+        def aviso_borrosa(idx, url):
+            # Para las fotos que no terminaron: su aviso de borrosa venía en su
+            # resultado, que no existe; se arma con la nitidez que alcanzó a medir.
+            valor = self._pl_nitidez.get(str(url))
+            if valor is not None and valor < self._PL_NITIDEZ_MIN:
+                warnings.append(
+                    f'Imagen {idx}: La foto se ve borrosa (nitidez {valor:.2f}, mínimo '
+                    f'{self._PL_NITIDEZ_MIN}): las NS/MAC pueden no leerse bien, vuelve a '
+                    'tomarla enfocando la etiqueta')
+
         for idx, url in enumerate(image_source, start=1):
+            fut = resultados[idx]
+            if fut in sin_terminar:
+                pendientes.append(url)
+                warnings.append(f'Imagen {idx}: no se alcanzó a procesar en el tiempo '
+                                f'límite ({tiempo_limite:g} s)')
+                aviso_borrosa(idx, url)
+                continue
             try:
-                res = self._ocr_packing_list_carton(
-                    url, extra_instructions=extra_instructions,
-                    model=model, max_tokens=max_tokens)
+                res = fut.result()
+            except TimeoutError as e:
+                pendientes.append(url)
+                warnings.append(f'Imagen {idx}: {e}')
+                aviso_borrosa(idx, url)
+                continue
             except Exception as e:
                 print('>>> ocr_packing_list error en imagen', idx, url, e)
                 warnings.append(f'Imagen {idx}: error al procesar ({e})')
+                aviso_borrosa(idx, url)
                 continue
 
             data = res.get('data') or {}
@@ -623,6 +738,8 @@ class Accesos(Accesos):
                 **extra,
                 'imagen': nombre_imagen,
                 'total_serials': len(serials_imagen),
+                'nitidez': data.get('nitidez'),
+                'foto_borrosa': bool(data.get('foto_borrosa')),
             })
 
             for serial in serials_imagen:
@@ -642,11 +759,16 @@ class Accesos(Accesos):
                     vistos[sn] = serial
                 serials.append(serial)
 
+        print(f'>>> ocr_packing_list: {len(cartones)} de {len(image_source)} imágenes con '
+              f'datos, {len(pendientes)} pendientes, '
+              f'{tiempo_limite - (deadline - time.monotonic()):.1f} s')
+
         if not cartones:
             return {
                 'status_code': 500,
                 'msg': 'No se pudo procesar ninguna imagen',
                 'warnings': warnings,
+                'data': {'imagenes_pendientes': pendientes} if pendientes else {},
             }
 
         for sn, dup in duplicados.items():
@@ -660,6 +782,8 @@ class Accesos(Accesos):
             datos['duplicados'] = list(duplicados.values())
         if correcciones:
             datos['correcciones'] = correcciones
+        if pendientes:
+            datos['imagenes_pendientes'] = pendientes
         datos['labelPhotos'] = image_source
         fecha_monterrey = datetime.now(timezone.utc).astimezone(
             ZoneInfo("America/Monterrey")
@@ -675,10 +799,101 @@ class Accesos(Accesos):
             }
         return {'status_code': 200, 'msg': 'OK', 'data': datos}
 
+    def _packing_list_llamar_modelo(self, imagenes: list, system: str, prompt: str,
+                                    model: str, max_tokens: int, reasoning='default',
+                                    timeout: float = 60) -> dict:
+        """
+        Igual que self.ai.ocr_general, pero mandando además 'reasoning'
+        (_PL_REASONING), que ocr_general de linkaform_api no permite pasar.
+        Reutiliza los helpers del cliente para armar el mensaje y para validar
+        la respuesta (detecta truncado y parsea el JSON del contenido).
+        reasoning='default' usa _PL_REASONING; None no manda el parámetro.
+
+        timeout es la duración TOTAL máxima de la llamada. El timeout de requests
+        no sirve para eso: mide el tiempo entre bytes, y OpenRouter manda espacios
+        en blanco cada pocos segundos mientras el modelo trabaja (una llamada con
+        timeout=5 duró 11.5 s). Por eso la respuesta se lee por partes y se corta
+        con TimeoutError al pasar el límite.
+        """
+        if reasoning == 'default':
+            reasoning = self._PL_REASONING
+        import json
+        import requests
+        from linkaform_api.integrations.openrouter import OPENROUTER_URL
+
+        payload = {
+            'model': model or self.ai.model,
+            'messages': [
+                {'role': 'system', 'content': system},
+                {'role': 'user', 'content': self.ai._build_user_content(prompt, imagenes)},
+            ],
+            'max_tokens': max_tokens,
+            'temperature': 0,
+        }
+        if reasoning:
+            payload['reasoning'] = reasoning
+        headers = dict(self.ai.headers, **{'X-Title': 'Clave10'})
+        limite = time.monotonic() + max(1, timeout)
+        # (conexión, entre bytes): si se deja de recibir del todo, requests corta.
+        resp = requests.post(OPENROUTER_URL, headers=headers, json=payload,
+                             timeout=(10, 30), stream=True)
+        partes = []
+        try:
+            for parte in resp.iter_content(chunk_size=None):
+                partes.append(parte)
+                if time.monotonic() > limite:
+                    raise TimeoutError(f'el modelo no respondió en {timeout:.0f} s')
+        finally:
+            resp.close()
+        cuerpo = b''.join(partes).decode('utf-8', errors='replace')
+        if resp.status_code != 200:
+            raise RuntimeError(f'OpenRouter [{resp.status_code}]: {cuerpo}')
+        return self.ai._parse_json(json.loads(cuerpo))
+
+    def _ocr_packing_list_carton_con_reintentos(self, url, deadline: float = None,
+                                                **kwargs) -> dict:
+        """
+        Llama a _ocr_packing_list_carton y, si truena o no regresa NS, lo vuelve a
+        intentar (hasta _PL_INTENTOS veces) mientras quede tiempo antes de deadline.
+        Si todos los intentos fallan, propaga el último error (o regresa el último
+        resultado sin NS) para que ocr_packing_list lo reporte como antes.
+        TimeoutError (no hubo tiempo para llamar al modelo) se propaga solo si no
+        hubo un error previo más útil que reportar.
+        """
+        error, res, hechos = None, None, 0
+        for intento in range(1, self._PL_INTENTOS + 1):
+            if intento > 1:
+                espera = self._PL_ESPERA_REINTENTO * (intento - 1)
+                if deadline and time.monotonic() + espera + self._PL_TIEMPO_MIN_INTENTO > deadline:
+                    print(f'>>> ocr_packing_list: sin tiempo para reintentar {url}')
+                    break
+                print(f'>>> ocr_packing_list: reintento {intento} de {url} '
+                      f'({error or "sin NS"})'[:300])
+                time.sleep(espera)
+            hechos = intento
+            try:
+                res = self._ocr_packing_list_carton(url, deadline=deadline, **kwargs)
+            except TimeoutError:
+                if error is None:
+                    raise
+                break
+            except Exception as e:
+                error, res = e, None
+                continue
+            if (res.get('data') or {}).get('serials'):
+                if intento > 1:
+                    print(f'>>> ocr_packing_list: {url} OK en el intento {intento}')
+                return res
+            error = None
+        if res is not None:
+            return res
+        raise RuntimeError(f'{hechos} intento(s): {error}') from error
+
     def _ocr_packing_list_carton(self, image_source,
                                  extra_instructions: str = None,
                                  model: str = 'google/gemini-3.5-flash',
-                                 max_tokens: int = 8000) -> dict:
+                                 max_tokens: int = 8000,
+                                 deadline: float = None) -> dict:
         """
         Extrae los datos de una foto de la etiqueta de un cartón/caja de equipo
         de telecomunicaciones (ej. ONTs Huawei): los datos generales impresos en
@@ -695,6 +910,9 @@ class Accesos(Accesos):
                           densas y 'lite' tiende a omitir filas.
             max_tokens:   Sube este valor si el cartón trae muchas unidades
                           (varias caras/fotos o cajas grandes).
+            deadline:     time.monotonic() a partir del cual ya no se llama al
+                          modelo (TimeoutError) ni se hace la lectura intensiva
+                          de códigos de barras.
 
         Returns:
             dict con:
@@ -793,6 +1011,15 @@ class Accesos(Accesos):
         # para corregir el SN/MAC al final y su orientación para enderezar las fotos.
         imagenes = self._cargar_imagenes(image_source)
         lectura = self._leer_barcodes(imagenes)
+        # La nitidez se mide antes de enderezar: girar la foto la mueve hasta 0.35.
+        nitidez = [self._nitidez(img) if img is not None else None for img in imagenes]
+        # Se guarda por URL en cuanto se mide: si la foto no alcanza a terminar en
+        # el tiempo límite, ocr_packing_list todavía puede avisar que está borrosa.
+        if isinstance(getattr(self, '_pl_nitidez', None), dict):
+            for src, valor in zip(image_source, nitidez):
+                if valor is not None:
+                    self._pl_nitidez[str(src)] = valor
+        nitidez = [n for n in nitidez if n is not None]
 
         # Las etiquetas de ZTE tienen otro formato (sin Prod ID ni MAC por unidad),
         # se reconocen por sus S/N 'ZTEG...' en los códigos de barras y llevan su
@@ -828,7 +1055,11 @@ class Accesos(Accesos):
         # Llamada al modelo de OpenRouter: le mandamos la(s) imagen(es) + system + prompt.
         # Si son varias imágenes (varias caras del cartón), el modelo las analiza como
         # un solo cartón, por eso el prompt dice "different faces/photos of the SAME carton".
-        raw_text = self.ai.ocr_general(imagenes_llm + recortes, system, prompt, model=model, max_tokens=max_tokens)
+        if deadline and time.monotonic() > deadline:
+            raise TimeoutError('se alcanzó el tiempo límite antes de llamar al modelo')
+        raw_text = self._packing_list_llamar_modelo(
+            imagenes_llm + recortes, system, prompt, model=model, max_tokens=max_tokens,
+            timeout=min(90, deadline - time.monotonic()) if deadline else 90)
 
         # La respuesta viene con la forma típica de una API tipo OpenAI/OpenRouter:
         # {'choices': [{'message': {'content': <el JSON que pedimos>}}], ...}
@@ -876,27 +1107,84 @@ class Accesos(Accesos):
         # El LLM a veces confunde 'B' con '8' (y 'D' con '0') en el SN/MAC. Cada
         # unidad trae su SN y MAC también en código de barras, así que cuando se
         # logran decodificar se usan para corregir lo leído por el modelo.
+        # Una foto desenfocada casi no deja leer los códigos de barras y el modelo
+        # confunde más caracteres: se avisa para que se vuelva a tomar.
+        if nitidez:
+            datos['nitidez'] = round(min(nitidez), 2)
+            datos['foto_borrosa'] = datos['nitidez'] < self._PL_NITIDEZ_MIN
+            if datos['foto_borrosa']:
+                errores.append(
+                    f"La foto se ve borrosa (nitidez {datos['nitidez']}, mínimo "
+                    f"{self._PL_NITIDEZ_MIN}): las NS/MAC pueden no leerse bien, vuelve a "
+                    "tomarla enfocando la etiqueta")
+
+        def queda_tiempo(segundos=0):
+            return not deadline or time.monotonic() + segundos < deadline
+
         if not lectura['disponible']:
             errores.append('No está instalada la lectura de códigos de barras (zxing-cpp): '
                            'las NS/MAC no se verificaron')
-        elif not lectura['valores']:
-            errores.append('No se pudieron leer los códigos de barras de la foto: '
-                           'las NS/MAC no se verificaron')
         else:
+            barcodes = set(lectura['valores'])
             correcciones, sin_verificar = self._packing_list_corregir_con_barcodes(
-                datos, lectura['valores'])
+                datos, barcodes)
             # La pasada normal no siempre lee todas las barras (las más angostas
             # fallan) y entonces NS/MAC bien leídas por el LLM quedan sin verificar.
             # Solo en ese caso se hace la lectura intensiva, sobre las fotos ya
             # enderezadas, y se vuelve a intentar.
-            if sin_verificar:
-                intensiva = self._leer_barcodes(imagenes, intensivo=True)
-                extra, sin_verificar = self._packing_list_corregir_con_barcodes(
-                    datos, lectura['valores'] | intensiva['valores'])
+            if sin_verificar and not queda_tiempo():
+                print('>>> ocr_packing_list: sin tiempo para la lectura intensiva')
+            elif sin_verificar:
+                barcodes |= self._leer_barcodes(imagenes, intensivo=True)['valores']
+                extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
                 correcciones += extra
+            # Si siguen faltando (típico de una foto desenfocada), pasada dirigida.
+            if sin_verificar and queda_tiempo():
+                nuevos = self._leer_barcodes_dirigido(imagenes, lectura['orientaciones']) - barcodes
+                print('>>> ocr_packing_list: pasada dirigida, códigos nuevos=', nuevos)
+                if nuevos:
+                    barcodes |= nuevos
+                    extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
+                    correcciones += extra
+
+            # El código 2D (DataMatrix) del panel trae los PROD ID de todas las
+            # unidades: confirma que la lista está completa y bien leída.
+            faltantes = []
+            ids_2d = self._leer_codigo_2d(imagenes)
+            if ids_2d:
+                extra, avisos_2d, faltantes = self._packing_list_verificar_prod_ids(datos, ids_2d)
+                correcciones += extra
+                errores.extend(avisos_2d)
+
+            # Lo que siga sin verificar (o faltando) se le vuelve a pedir al modelo
+            # con razonamiento alto. Si falla, se queda la primera lectura.
+            por_releer = self._packing_list_sin_verificar(datos, barcodes)
+            if (por_releer or faltantes) and not queda_tiempo(self._PL_TIEMPO_MIN_SEGUNDA):
+                print('>>> ocr_packing_list: sin tiempo para la segunda lectura')
+            elif por_releer or faltantes:
+                restante = (deadline - time.monotonic() - 3) if deadline else self._PL_SEGUNDA_TIMEOUT
+                try:
+                    correcciones += self._packing_list_segunda_lectura(
+                        datos, por_releer, faltantes, barcodes, imagenes_llm + recortes,
+                        system, model=model, timeout=min(self._PL_SEGUNDA_TIMEOUT, restante))
+                except Exception as e:
+                    print('>>> ocr_packing_list: segunda lectura falló', e)
+                    errores.append(f'No se pudo hacer la segunda lectura con el modelo ({e})'[:300])
+                extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
+                correcciones += extra
+                presentes = {(x.get('prod_id') or '').upper() for x in datos.get('serials') or []}
+                faltantes = [f for f in faltantes if f not in presentes]
+
+            for prod_id in faltantes:
+                errores.append(f'La unidad con PROD ID {prod_id} está en el código 2D de la caja '
+                               'pero no se encontró su etiqueta, revisarla manualmente')
             if correcciones:
                 datos['correcciones'] = correcciones
-            errores.extend(sin_verificar)
+            if barcodes:
+                errores.extend(sin_verificar)
+            else:
+                errores.append('No se pudieron leer los códigos de barras de la foto: '
+                               'las NS/MAC no se verificaron')
 
         modelo_series = datos.get('modelo') or ''
         marca_series = datos.get('marca') or ''
@@ -1093,11 +1381,19 @@ class Accesos(Accesos):
                 imagenes.append(None)
         return imagenes
 
-    def _imagen_a_data_url(self, img, quality: int = 90) -> str:
-        """Convierte una imagen PIL en data URL JPEG para mandarla al modelo."""
+    def _imagen_a_data_url(self, img, quality: int = 85) -> str:
+        """
+        Convierte una imagen PIL en data URL JPEG para mandarla al modelo. Si pasa
+        de _PL_LADO_MAX px por lado se manda una copia reducida: el modelo reescala
+        por dentro y una foto completa de celular solo hace pesado el payload.
+        """
         import base64
         import io
+        from PIL import Image
 
+        if max(img.size) > self._PL_LADO_MAX:
+            img = img.copy()
+            img.thumbnail((self._PL_LADO_MAX, self._PL_LADO_MAX), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=quality)
         b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
@@ -1107,7 +1403,8 @@ class Accesos(Accesos):
                             traslape: float = 0.12, escala: int = 2) -> list:
         """
         Divide cada foto en una cuadrícula de secciones que se traslapan (para no
-        partir una etiqueta a la mitad) y amplía cada sección. Regresa los recortes
+        partir una etiqueta a la mitad) y amplía cada sección hasta 'escala' veces,
+        sin pasar de _PL_LADO_RECORTE px por lado. Regresa los recortes
         como data URLs JPEG listos para mandarse al modelo junto con la foto original.
         """
         from PIL import Image
@@ -1128,7 +1425,10 @@ class Accesos(Accesos):
                         int(min(alto, (fila + 1) * paso_y + extra_y)),
                     )
                     rec = img.crop(caja)
-                    rec = rec.resize((rec.width * escala, rec.height * escala), Image.LANCZOS)
+                    factor = min(escala, self._PL_LADO_RECORTE / max(rec.size))
+                    if abs(factor - 1) > 0.01:
+                        rec = rec.resize((int(rec.width * factor), int(rec.height * factor)),
+                                         Image.LANCZOS)
                     recortes.append(self._imagen_a_data_url(rec))
         return recortes
 
@@ -1180,6 +1480,9 @@ class Accesos(Accesos):
                 else:
                     bases, escalas = (img,), (1, 2, 3)
                     binarizadores = (zxingcpp.Binarizer.LocalAverage,)
+                # Las escalas que pasan de _PL_MPX_BARCODES se omiten (x1 siempre va).
+                escalas = [e for e in escalas
+                           if e == 1 or img.width * img.height * e * e <= self._PL_MPX_BARCODES]
                 for base in bases:
                     for escala in escalas:
                         im = base if escala == 1 else base.resize(
@@ -1284,6 +1587,219 @@ class Accesos(Accesos):
                     serial['warning'] = True
                     serial['message_warning'] = 'SN' + mensaje[len(campo):]
         return avisos, sin_verificar
+
+    @staticmethod
+    def _limpiar_valor(valor) -> str:
+        """SN/MAC/PROD ID sin espacios, dos puntos ni guiones, en mayúsculas."""
+        return re.sub(r'[\s:\-]', '', str(valor or '')).upper()
+
+    def _nitidez(self, img):
+        """
+        Qué tan enfocada está la foto, medido en las zonas con más contraste (la
+        etiqueta): varianza del Laplaciano entre el contraste al cuadrado, sobre
+        la foto reducida a 2000 px para que no dependa de la cámara. Una foto
+        enfocada da ~2.5 o más; una desenfocada, ~1.3. None si falta OpenCV.
+        """
+        try:
+            import cv2
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            return None
+        im = img.convert('L')
+        im.thumbnail((2000, 2000), Image.LANCZOS)
+        g = np.asarray(im, dtype=np.float64)
+        lap = cv2.Laplacian(g, cv2.CV_64F)
+        t = 62
+        celdas = [
+            (lap[y:y + t, x:x + t].var(), g[y:y + t, x:x + t].std())
+            for y in range(0, g.shape[0] - t, t) for x in range(0, g.shape[1] - t, t)
+        ]
+        if not celdas:
+            return None
+        celdas.sort(key=lambda c: c[1])
+        top = celdas[-max(1, len(celdas) // 10):]
+        return float(np.median([v / (c * c + 1e-6) for v, c in top]))
+
+    def _leer_barcodes_dirigido(self, imagenes: list, orientaciones: list) -> set:
+        """
+        Lectura de Code128 pensada para fotos desenfocadas: en una foto borrosa
+        las barras más delgadas (~1.7 px) se funden. Se promedia a lo largo de
+        las barras (limpia ruido sin perder información), se amplía solo en la
+        dirección que las cruza y se le da nitidez en esa dirección. Las fotos ya
+        vienen enderezadas (barras verticales); si no se supo su orientación se
+        prueba también girada 90°. ~1 s por foto. Requiere OpenCV.
+        """
+        try:
+            import cv2
+            import numpy as np
+            import zxingcpp
+        except ImportError as e:
+            print('>>> _leer_barcodes_dirigido: deshabilitada', e)
+            return set()
+        valores = set()
+        for img, giro in zip(imagenes, orientaciones):
+            if img is None:
+                continue
+            g = np.asarray(img.convert('L'))
+            variantes = [g] if giro is not None else [g, cv2.rotate(g, cv2.ROTATE_90_CLOCKWISE)]
+            try:
+                for base in variantes:
+                    for largo, fx, fuerza, sigma in self._PL_COMBOS_DIRIGIDA:
+                        if base.size * fx > self._PL_MPX_BARCODES:
+                            continue
+                        im = cv2.blur(base, (1, largo))
+                        im = cv2.resize(im, None, fx=fx, fy=1, interpolation=cv2.INTER_CUBIC)
+                        borrosa = cv2.GaussianBlur(im, (0, 0), sigmaX=fx * sigma, sigmaY=0.1)
+                        im = cv2.addWeighted(im, 1 + fuerza, borrosa, -fuerza, 0)
+                        for binarizador in (zxingcpp.Binarizer.LocalAverage,
+                                            zxingcpp.Binarizer.GlobalHistogram):
+                            for r in zxingcpp.read_barcodes(
+                                    im, formats=zxingcpp.BarcodeFormat.Code128,
+                                    binarizer=binarizador):
+                                texto = (r.text or '').strip()
+                                if re.fullmatch(r'[0-9A-Z]+', texto):
+                                    valores.add(texto)
+            except Exception as e:
+                print('>>> _leer_barcodes_dirigido error', e)
+        return valores
+
+    def _leer_codigo_2d(self, imagenes: list) -> set:
+        """
+        Lee el código 2D (DataMatrix/QR) del panel de la etiqueta. En las cajas
+        Huawei trae los PROD ID de todas las unidades, uno por línea, y por su
+        tamaño se lee aun con la foto borrosa. Regresa el set de valores.
+        """
+        try:
+            import zxingcpp
+        except ImportError:
+            return set()
+        valores = set()
+        for img in imagenes:
+            if img is None:
+                continue
+            try:
+                for r in zxingcpp.read_barcodes(
+                        img, formats=zxingcpp.BarcodeFormat.DataMatrix | zxingcpp.BarcodeFormat.QRCode):
+                    for linea in re.split(r'[\r\n,;]+', r.text or ''):
+                        linea = self._limpiar_valor(linea)
+                        if re.fullmatch(r'[0-9A-Z]{8,}', linea):
+                            valores.add(linea)
+            except Exception as e:
+                print('>>> _leer_codigo_2d error', e)
+        print('>>> _leer_codigo_2d valores=', valores)
+        return valores
+
+    def _packing_list_verificar_prod_ids(self, datos: dict, ids_2d: set) -> tuple:
+        """
+        Compara los PROD ID leídos por el modelo con los del código 2D. Solo se
+        aplica si el código 2D parece la lista de PROD ID de la caja (al menos la
+        mitad coinciden tal cual); si no, se ignora.
+        - Un PROD ID que no está en el 2D se corrige si exactamente uno de los
+          que sobran difiere en un carácter o en una confusión B/8, D/0, O/0.
+        - Los del 2D que no aparecen en ninguna unidad se regresan como faltantes.
+
+        Returns:
+            tupla (correcciones, avisos, faltantes)
+        """
+        serials = [x for x in datos.get('serials') or [] if x.get('prod_id')]
+        if not serials:
+            return [], [], []
+        if sum(self._limpiar_valor(x['prod_id']) in ids_2d for x in serials) < len(serials) / 2:
+            print('>>> ocr_packing_list: el código 2D no coincide con los PROD ID, se ignora')
+            return [], [], []
+        correcciones, avisos = [], []
+        libres = ids_2d - {self._limpiar_valor(x['prod_id']) for x in serials}
+        for serial in serials:
+            valor = self._limpiar_valor(serial['prod_id'])
+            if valor in ids_2d:
+                continue
+            clave = valor.translate(self._OCR_CONFUSIONES)
+            candidatos = [
+                b for b in libres
+                if self._difiere_un_caracter(b, valor)
+                or (len(b) == len(valor) and b.translate(self._OCR_CONFUSIONES) == clave)
+            ]
+            if len(candidatos) == 1:
+                serial['prod_id'] = candidatos[0]
+                libres.discard(candidatos[0])
+                correcciones.append(f'prod_id corregido por código 2D: {valor} -> {candidatos[0]}')
+            else:
+                avisos.append(f'prod_id {valor} no está en el código 2D de la caja, '
+                              'revisarlo manualmente')
+        return correcciones, avisos, sorted(libres)
+
+    def _packing_list_sin_verificar(self, datos: dict, barcodes: set) -> list:
+        """Unidades (con PROD ID) cuyo SN o MAC no coincide con ningún código de barras."""
+        return [
+            x for x in datos.get('serials') or []
+            if x.get('prod_id') and any(
+                self._limpiar_valor(x.get(campo)) and self._limpiar_valor(x.get(campo)) not in barcodes
+                for campo in ('sn', 'mac'))
+        ]
+
+    def _packing_list_segunda_lectura(self, datos: dict, por_releer: list, faltantes: list,
+                                      barcodes: set, imagenes: list, system: str,
+                                      model: str = None, timeout: float = 90) -> list:
+        """
+        Le vuelve a pedir al modelo, con razonamiento alto, el SN y la MAC solo de
+        las unidades sin verificar (por_releer) y de las que están en el código 2D
+        pero no se leyeron (faltantes). Reemplaza los valores que no estaban
+        verificados por código de barras y agrega las unidades faltantes que
+        encuentre. Regresa la lista de correcciones hechas.
+        """
+        prod_ids = [self._limpiar_valor(x['prod_id']) for x in por_releer] + list(faltantes)
+        prompt = (
+            "The images are photo(s) of a telecommunications equipment carton label, "
+            "followed by ZOOMED sections of the same photo(s). Each individual unit label "
+            "shows 'PROD ID: ...' next to 'SN: ...' and 'MAC: ...'. For EACH of the "
+            f"following PROD IDs, find its unit label and transcribe its SN and MAC: "
+            f"{', '.join(prod_ids)}.\n\n"
+            "CHARACTER ACCURACY (critical): SN and MAC are uppercase hexadecimal (only 0-9 "
+            "and A-F; MACs are 12 chars). The letter 'B' and the digit '8' look very similar, "
+            "as do 'D' and '0': read every character individually in the zoomed sections. "
+            "'B' has a straight, flat vertical stroke on its LEFT side; '8' is rounded on "
+            "BOTH sides. 'D' has a straight left side; '0' is an oval. Do NOT infer "
+            "characters from other units' serials. Do not include the 'SN:' / 'MAC:' "
+            "prefixes, spaces, colons or hyphens. If a PROD ID or a value is not visible, "
+            "use null.\n\n"
+            "Return ONLY a JSON object with this exact structure:\n"
+            '{"serials": [{"prod_id": "string", "sn": "string or null", "mac": "string or null"}]}'
+        )
+        raw = self._packing_list_llamar_modelo(
+            imagenes, system, prompt, model=model, max_tokens=self._PL_SEGUNDA_MAX_TOKENS,
+            reasoning=self._PL_SEGUNDA_REASONING, timeout=timeout)
+        contenido = ((raw.get('choices') or [{}])[0].get('message') or {}).get('content') or {}
+        leidos = {
+            self._limpiar_valor(x.get('prod_id')): x
+            for x in (contenido.get('serials') if isinstance(contenido, dict) else None) or []
+            if isinstance(x, dict) and x.get('prod_id')
+        }
+        print('>>> ocr_packing_list: segunda lectura=', leidos)
+
+        correcciones = []
+        for serial in por_releer:
+            nuevo = leidos.get(self._limpiar_valor(serial['prod_id']))
+            if not nuevo:
+                continue
+            for campo in ('sn', 'mac'):
+                actual = self._limpiar_valor(serial.get(campo))
+                valor = self._limpiar_valor(nuevo.get(campo))
+                if valor and valor != actual and actual not in barcodes:
+                    serial[campo] = valor
+                    correcciones.append(f'{campo} corregido por segunda lectura del modelo: '
+                                        f'{actual} -> {valor}')
+        for prod_id in faltantes:
+            nuevo = leidos.get(prod_id)
+            if nuevo and (nuevo.get('sn') or nuevo.get('mac')):
+                datos.setdefault('serials', []).append({
+                    'prod_id': prod_id,
+                    'sn': self._limpiar_valor(nuevo.get('sn')) or None,
+                    'mac': self._limpiar_valor(nuevo.get('mac')) or None,
+                })
+                correcciones.append(f'unidad {prod_id} agregada por segunda lectura del modelo '
+                                    '(estaba en el código 2D)')
+        return correcciones
 
     @staticmethod
     def _difiere_un_caracter(a: str, b: str) -> bool:
@@ -1444,8 +1960,17 @@ if __name__ == "__main__":
         response = acceso_obj.ocr_packing_list(
             image_source=images,
             extra_instructions=extra_instructions,
+            tiempo_limite=data.get('tiempo_limite'),
+            max_workers=data.get('max_workers'),
         )
     else:
         response = {'msg': 'Empty', 'valid_options': ['ocr_id', 'ocr_doc', 'ocr_batch', 'ocr_paquete', 'ocr_truck', 'ocr_vehiculo', 'ocr_persona', 'ocr_equipo', 'ocr_articulo_perdido', 'ocr_articulo', 'ocr_packing_list', 'formatear_serials']}
 
     acceso_obj.HttpResponse({'data': response})
+
+    # ocr_packing_list deja hilos a medias cuando corta por tiempo límite. Python
+    # esperaría a que terminen antes de salir (y con eso volvería el 502), así que
+    # se vacía la salida y se termina el proceso sin esperarlos.
+    if getattr(acceso_obj, '_ocr_hilos_pendientes', False):
+        sys.stdout.flush()
+        os._exit(0)
