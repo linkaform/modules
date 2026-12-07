@@ -807,7 +807,8 @@ class Stock(Stock):
         stock_adjustments_moves y stock_scrap). Diferencias conocidas:
         no lee el cache de stock (el core lo lee y lo borra), y la merma se
         toma por product_code igual que en el core (no filtra por sku).
-        Los movimientos (move_in/move_out) solo cuentan desde 2025-12-01.
+        Los movimientos (move_in/move_out) cuentan con todo el historial; el
+        corte a 2025-12-01 quedo comentado en el $match.
 
         Args:
             product_code_by_sku (dict): {sku: product_code}; product_code puede
@@ -855,7 +856,11 @@ class Stock(Stock):
                     f"answers.{wh_obj}.{wh_field}": warehouse,
                     f"answers.{wh_obj}.{loc_field}": location,
                     f"answers.{f['stock_status']}": 'done',
-                    f"answers.{f['grading_date']}": {'$gte': '2025-12-01'},
+                    # Fecha de corte desactivada: sin un ajuste de inventario inicial a
+                    # esa fecha, descartaba el saldo previo y daba existencias negativas
+                    # (ej. F1468270 en PCI Puebla: -26,599 vs 96,742 reales).
+                    # Se deja comentada por si hay que restaurarla.
+                    # f"answers.{f['grading_date']}": {'$gte': '2025-12-01'},
                 }},
                 {'$unwind': f"$answers.{move_group}"},
                 {'$match': {
