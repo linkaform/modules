@@ -388,6 +388,8 @@ class Accesos(Accesos):
             'tipo_remolque': '6a319693884bec802c94fa44',
             'no_referencia_remolque': '6a443aa0f4bede456259a441',
             'num_sello': '6a319693884bec802c94fa45',
+            # Origen del sello esperado de la unidad: ia | logistica | manual.
+            'origen_sello': '6b11c785bcd0f9fcb044ba6f',
             'num_caja_contenedor': '6a319693884bec802c94fa46',
             'placas_de_caja': '6a319693884bec802c94fa47',
             'color_remolque_contenedor': '6a440b059581538d55b3565e',
@@ -824,6 +826,7 @@ class Accesos(Accesos):
                     # cuando está presente — si no, ambos comparten esta columna.
                     f['num_caja_contenedor']:        item.get('no_contenedor') or item.get('no_caja', ''),
                     f['num_sello']:                  item.get('no_sello', ''),
+                    **self.origen_sello_answer(item),
                     f['placas_de_caja']:             item.get('placas', ''),
                     f['color_remolque_contenedor']:  item.get('color', ''),
                     f['no_referencia_remolque']:     item.get('ref_remolque', ''),
@@ -918,8 +921,20 @@ class Accesos(Accesos):
         resultado = self.format_cr(self.cr.aggregate(query))
         return [r['area'] for r in resultado if r.get('area')]
 
+    ORIGENES_SELLO = ('ia', 'logistica', 'manual')
+
+    def origen_sello_answer(self, item):
+        """{field_id: origen} para una fila del grupo de remolques, o {} si el
+        campo origen_sello aún no existe en la forma o el origen no es válido."""
+        field = self.bitacora_transportista_fields.get('origen_sello')
+        origen = str(item.get('origen_sello') or '').strip().lower()
+        if not field or origen not in self.ORIGENES_SELLO:
+            return {}
+        return {field: origen}
+
     def get_bitac_transportista_record(self, record_id):
         f = self.bitacora_transportista_fields
+        origen_sello_expr = f'$$r.{f["origen_sello"]}' if f.get('origen_sello') else None
         query = [
             {'$match': {
                 'form_id': self.BITACORA_TRANSPORTISTAS,
@@ -1000,6 +1015,7 @@ class Accesos(Accesos):
                         'tipo_remolque': f'$$r.{f["tipo_remolque"]}',
                         'no_referencia_remolque': f'$$r.{f["no_referencia_remolque"]}',
                         'no_sello':      f'$$r.{f["num_sello"]}',
+                        'origen_sello':  origen_sello_expr,
                         'no_caja':       f'$$r.{f["num_caja_contenedor"]}',
                         'placas_caja':   f'$$r.{f["placas_de_caja"]}',
                         'color':         f'$$r.{f["color_remolque_contenedor"]}',
@@ -1501,6 +1517,7 @@ class Accesos(Accesos):
                     # cuando está presente — si no, ambos comparten esta columna.
                     f['num_caja_contenedor']:      item.get('no_contenedor') or item.get('no_caja', ''),
                     f['num_sello']:                item.get('no_sello', ''),
+                    **self.origen_sello_answer(item),
                     f['placas_de_caja']:           item.get('placas', ''),
                     f['color_remolque_contenedor']: item.get('color', ''),
                     f['no_referencia_remolque']:   item.get('ref_remolque', ''),
@@ -1604,6 +1621,7 @@ class Accesos(Accesos):
                     f['tipo_remolque']:             r.get('tipo_remolque', ''),
                     f['num_caja_contenedor']:       r.get('no_caja', ''),
                     f['num_sello']:                 r.get('no_sello', ''),
+                    **self.origen_sello_answer(r),
                     f['placas_de_caja']:            r.get('placas_caja', ''),
                     f['color_remolque_contenedor']: r.get('color', ''),
                     f['no_referencia_remolque']:    r.get('no_referencia_remolque', ''),
