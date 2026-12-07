@@ -108,6 +108,10 @@ class Base(Base):
             'workflow_log': {'forms': [], 'catalogs': [], 'scripts': [sdk('workflow_logs_sdk')]},
             # Reporte de asistencia (Caseta > Reportes). Se comparte como script.
             'turno_reportes': {'forms': [], 'catalogs': [], 'scripts': [report('asistencia_report')]},
+            # Kiosko facial: reconocer y mover turnos / dar de alta y borrar rostros.
+            # Sanic además revisa la key en cada petición (face_checkin.requiere_key).
+            'kiosko_facial': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_kiosko_sdk')]},
+            'kiosko_facial_registro': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_registro_sdk')]},
         }
 
         # Cada script se comparte junto con su gemelo *_sdk (Sanic). getattr: la imagen
