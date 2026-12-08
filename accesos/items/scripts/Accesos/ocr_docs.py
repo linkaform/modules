@@ -1,6 +1,7 @@
 # coding: utf-8
-import os, re, sys, time, simplejson
+import os, re, sys, time, threading, simplejson
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -8,6 +9,64 @@ from linkaform_api import settings
 from account_settings import *
 
 from accesos_utils import Accesos
+
+
+class _TurnosCPU:
+    """
+    Semáforo de turnos de CPU con prioridad: un turno libre se le da primero a
+    quien lo pide como prioritario (trabajo antes de llamar al modelo, sin el
+    cual la foto no se procesa); los no prioritarios (lectura extra de barras de
+    una foto que ya leyó el modelo) solo lo toman cuando nadie prioritario espera,
+    y entre ellos en orden de llegada (sin esto una foto esperó 88 s y nunca le
+    tocó, mientras a otra que llegó después le tocó en 2 s).
+    """
+
+    def __init__(self, turnos: int):
+        self._cond = threading.Condition()
+        self._libres = turnos
+        self._esperan_prioritarios = 0
+        self._cola_opcionales = []
+
+    def opcionales_en_espera(self) -> int:
+        with self._cond:
+            return len(self._cola_opcionales)
+
+    def tomar(self, timeout: float = None, prioritario: bool = True) -> bool:
+        fin = None if timeout is None else time.monotonic() + timeout
+        ficha = object()
+        with self._cond:
+            if prioritario:
+                self._esperan_prioritarios += 1
+            else:
+                self._cola_opcionales.append(ficha)
+
+            def puede():
+                if self._libres <= 0:
+                    return False
+                if prioritario:
+                    return True
+                return not self._esperan_prioritarios and self._cola_opcionales[0] is ficha
+
+            try:
+                while not puede():
+                    resta = None if fin is None else fin - time.monotonic()
+                    if resta is not None and resta <= 0:
+                        return False
+                    self._cond.wait(resta)
+                self._libres -= 1
+                return True
+            finally:
+                if prioritario:
+                    self._esperan_prioritarios -= 1
+                else:
+                    self._cola_opcionales.remove(ficha)
+                # Cambió quién va primero: que los demás lo vuelvan a revisar.
+                self._cond.notify_all()
+
+    def soltar(self):
+        with self._cond:
+            self._libres += 1
+            self._cond.notify_all()
 
 
 class Accesos(Accesos):
@@ -559,7 +618,16 @@ class Accesos(Accesos):
     #   OpenRouter reserva saldo por cada llamada en curso (max_tokens completo):
     #   con poco saldo, 10 a la vez pueden dar 402 in_flight_budget (se reintenta).
     #   Cada hilo puede ocupar ~150 MB en su pico (foto + lectura de barras).
-    _PL_MAX_WORKERS = 10
+    #   Desde que el trabajo de CPU va por turnos (_PL_MAX_CPU) y las descargas
+    #   tienen tope (_PL_MAX_EN_CURSO), los hilos casi solo esperan: se lanza uno
+    #   por foto (hasta este tope) para que una foto que espera su lectura extra
+    #   de barras no le quite el hilo a una que ni ha empezado. Las llamadas al
+    #   modelo salen escalonadas por los turnos de CPU, no todas a la vez.
+    _PL_MAX_WORKERS = 30
+    # - Fotos que pueden estar a la vez entre la descarga y la llamada al modelo
+    #   (con la foto a color completa en memoria, ~40 MB). Después de la llamada
+    #   la foto se guarda en escala de grises (~13 MB) hasta terminar.
+    _PL_MAX_EN_CURSO = 6
     # - Segundos máximos del proceso completo. Al cumplirse se responde 206 con
     #   lo ya procesado y las fotos faltantes en 'imagenes_pendientes', en vez de
     #   dejar que el gateway corte el request y se pierda todo.
@@ -574,7 +642,26 @@ class Accesos(Accesos):
     # - Lado mayor (px) de las imágenes que se mandan al modelo como data URL.
     #   Los códigos de barras se leen siempre sobre la foto original: reducirla
     #   antes hacía que se perdieran barras (hasta 6 de 32 en una foto).
-    _PL_LADO_MAX = 3000
+    #   Con 3000 girar y codificar cada foto tardaba 2-6 s; los SN/MAC los lee el
+    #   modelo en los recortes ampliados, la foto completa solo da el contexto.
+    _PL_LADO_MAX = 2000
+    # - Cuántos hilos pueden hacer a la vez trabajo pesado de CPU (lectura de
+    #   barras, nitidez, giro, recortes). Las llamadas al modelo no cuentan: esas
+    #   siguen hasta _PL_MAX_WORKERS. Con los 10 hilos compitiendo por la CPU, la
+    #   lectura intensiva de barras (~2 s sola) tardaba 18-55 s, y al llegar el
+    #   tiempo límite casi todas las fotos iban a medias. Con pocos a la vez las
+    #   fotos terminan una tras otra y las que no alcanzan quedan sin empezar.
+    _PL_MAX_CPU = 3
+    # - Segundos máximos de la lectura intensiva y de la dirigida de barras, cada
+    #   una. Se revisa entre pasadas: lo leído hasta ahí se conserva.
+    _PL_TIEMPO_BARCODES_EXTRA = 12
+    # - Cuando varias fotos esperan su lectura extra, el tiempo que queda se
+    #   reparte entre ellas (sin bajar de este mínimo por foto), para que no se lo
+    #   acaben las primeras y a las últimas no les toque nada.
+    _PL_TIEMPO_BARCODES_EXTRA_MIN = 4
+    # - Segundos antes del tiempo límite en que debe acabar la lectura extra de
+    #   barras: si se pasa, la foto ya leída por el modelo cuenta como pendiente.
+    _PL_MARGEN_FINAL = 3
     # - Tope de píxeles de las versiones ampliadas para leer códigos de barras.
     #   Sin tope, la lectura intensiva de una foto de 12.8 MP llegaba a ~200 MP y
     #   tardaba ~9 s; con 64 MP tarda ~1.8 s y lee los mismos códigos.
@@ -656,6 +743,10 @@ class Accesos(Accesos):
 
         # Nitidez de cada foto (url -> valor), la llenan los hilos en cuanto la miden.
         self._pl_nitidez = {}
+        # Turnos de CPU y cupo de descargas compartidos por los hilos de esta
+        # llamada (ver _pl_cpu y _pl_en_curso).
+        self._pl_cpu_sem = _TurnosCPU(self._PL_MAX_CPU)
+        self._pl_en_curso_sem = threading.Semaphore(self._PL_MAX_EN_CURSO)
 
         # Cada foto se procesa en su propio hilo; los resultados se juntan después
         # en el orden original para que la detección de duplicados no cambie.
@@ -798,6 +889,51 @@ class Accesos(Accesos):
                 'warnings': warnings,
             }
         return {'status_code': 200, 'msg': 'OK', 'data': datos}
+
+    @contextmanager
+    def _pl_cpu(self, hasta: float = None, obligatorio: bool = True):
+        """
+        Turno de CPU para el trabajo pesado de una foto (ver _PL_MAX_CPU), con
+        espera máxima hasta el time.monotonic() 'hasta'. Los obligatorios tienen
+        prioridad sobre los opcionales (ver _TurnosCPU). Si no se consigue:
+        - obligatorio=True lanza TimeoutError (la foto queda pendiente, igual que
+          cuando no queda tiempo para llamar al modelo).
+        - obligatorio=False entrega False para que quien llama se salte ese paso.
+        Sin semáforo (llamada directa a _ocr_packing_list_carton) no limita nada.
+        """
+        sem = getattr(self, '_pl_cpu_sem', None)
+        if sem is None:
+            yield True
+            return
+        espera = max(0, hasta - time.monotonic()) if hasta else None
+        if not sem.tomar(timeout=espera, prioritario=obligatorio):
+            if obligatorio:
+                raise TimeoutError('se alcanzó el tiempo límite esperando turno de CPU')
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            sem.soltar()
+
+    @contextmanager
+    def _pl_en_curso(self, hasta: float = None):
+        """
+        Cupo para tener una foto a color en memoria, de la descarga a la llamada
+        al modelo (ver _PL_MAX_EN_CURSO). Si no se consigue antes de 'hasta' la
+        foto queda pendiente (TimeoutError).
+        """
+        sem = getattr(self, '_pl_en_curso_sem', None)
+        if sem is None:
+            yield
+            return
+        espera = max(0, hasta - time.monotonic()) if hasta else None
+        if not sem.acquire(timeout=espera):
+            raise TimeoutError('se alcanzó el tiempo límite esperando turno de descarga')
+        try:
+            yield
+        finally:
+            sem.release()
 
     def _packing_list_llamar_modelo(self, imagenes: list, system: str, prompt: str,
                                     model: str, max_tokens: int, reasoning='default',
@@ -1007,42 +1143,84 @@ class Accesos(Accesos):
 
         print('>>> ocr_packing_list image_source=', image_source)
 
+        # Medición de tiempos por etapa. Cada foto corre en su propio hilo, así que
+        # cada línea lleva el nombre del archivo; se imprime al terminar cada etapa
+        # para que se vea hasta dónde llegó aunque luego truene o se acabe el tiempo.
+        nombre = str(image_source[0]).rsplit('/', 1)[-1][:60] if image_source else '?'
+        t_inicio = t_etapa = time.monotonic()
+
+        def medir(etapa):
+            nonlocal t_etapa
+            ahora = time.monotonic()
+            print(f'>>> tiempos [{nombre}] {etapa}: {ahora - t_etapa:.2f} s')
+            t_etapa = ahora
+
         # Los códigos de barras se leen antes de llamar al modelo: sus valores sirven
         # para corregir el SN/MAC al final y su orientación para enderezar las fotos.
-        imagenes = self._cargar_imagenes(image_source)
-        lectura = self._leer_barcodes(imagenes)
-        # La nitidez se mide antes de enderezar: girar la foto la mueve hasta 0.35.
-        nitidez = [self._nitidez(img) if img is not None else None for img in imagenes]
-        # Se guarda por URL en cuanto se mide: si la foto no alcanza a terminar en
-        # el tiempo límite, ocr_packing_list todavía puede avisar que está borrosa.
-        if isinstance(getattr(self, '_pl_nitidez', None), dict):
-            for src, valor in zip(image_source, nitidez):
-                if valor is not None:
-                    self._pl_nitidez[str(src)] = valor
-        nitidez = [n for n in nitidez if n is not None]
+        # Cupo de fotos a color en memoria (ver _PL_MAX_EN_CURSO), de la descarga
+        # hasta tener listo lo que se le manda al modelo.
+        with self._pl_en_curso(deadline):
+            medir('espera_descarga')
+            imagenes = self._cargar_imagenes(image_source)
+            medir('descarga')
+            # Todo lo que sigue hasta la llamada al modelo es CPU: se hace con turno
+            # (ver _PL_MAX_CPU). Si no llega el turno antes del límite la foto queda
+            # pendiente.
+            with self._pl_cpu(deadline):
+                medir('espera_cpu')
+                lectura = self._leer_barcodes(imagenes)
+                medir('barcodes')
+                # El código 2D (DataMatrix) del panel trae los PROD ID de todas las
+                # unidades y se usa al final para confirmar la lista. Es barato
+                # (~0.4 s) y se lee aquí, con turno prioritario, para que no se
+                # quede sin leer si después no alcanza el tiempo.
+                ids_2d = self._leer_codigo_2d(imagenes)
+                medir('codigo_2d')
+                # La nitidez se mide antes de enderezar: girar la foto la mueve hasta 0.35.
+                nitidez = [self._nitidez(img) if img is not None else None for img in imagenes]
+                medir('nitidez')
+                # Se guarda por URL en cuanto se mide: si la foto no alcanza a terminar en
+                # el tiempo límite, ocr_packing_list todavía puede avisar que está borrosa.
+                if isinstance(getattr(self, '_pl_nitidez', None), dict):
+                    for src, valor in zip(image_source, nitidez):
+                        if valor is not None:
+                            self._pl_nitidez[str(src)] = valor
+                nitidez = [n for n in nitidez if n is not None]
 
-        # Las etiquetas de ZTE tienen otro formato (sin Prod ID ni MAC por unidad),
-        # se reconocen por sus S/N 'ZTEG...' en los códigos de barras y llevan su
-        # propio prompt. Cualquier otra etiqueta sigue con el prompt de Huawei.
-        if any(self._RE_SN_ZTE.fullmatch(b) for b in lectura['valores']):
-            print('>>> ocr_packing_list: formato ZTE')
-            system, prompt = self._packing_list_prompt_zte()
-            if extra_instructions:
-                prompt += f"\n\nAdditional instructions: {extra_instructions}"
+                # Las etiquetas de ZTE tienen otro formato (sin Prod ID ni MAC por unidad),
+                # se reconocen por sus S/N 'ZTEG...' en los códigos de barras y llevan su
+                # propio prompt. Cualquier otra etiqueta sigue con el prompt de Huawei.
+                if any(self._RE_SN_ZTE.fullmatch(b) for b in lectura['valores']):
+                    print('>>> ocr_packing_list: formato ZTE')
+                    system, prompt = self._packing_list_prompt_zte()
+                    if extra_instructions:
+                        prompt += f"\n\nAdditional instructions: {extra_instructions}"
 
-        # Si la foto viene girada (ej. de cabeza) el modelo lee el texto al revés y
-        # confunde más caracteres. Se endereza y se le manda la versión derecha.
-        imagenes_llm = list(image_source)
-        for i, grados in enumerate(lectura['orientaciones']):
-            if grados:
-                print(f'>>> ocr_packing_list: enderezando imagen {i + 1} ({grados}°)')
-                imagenes[i] = imagenes[i].rotate(-grados, expand=True)
-                imagenes_llm[i] = self._imagen_a_data_url(imagenes[i])
+                # Si la foto viene girada (ej. de cabeza) el modelo lee el texto al revés y
+                # confunde más caracteres. Se endereza y se le manda la versión derecha.
+                for i, grados in enumerate(lectura['orientaciones']):
+                    if grados:
+                        print(f'>>> ocr_packing_list: enderezando imagen {i + 1} ({grados}°)')
+                        imagenes[i] = imagenes[i].rotate(-grados, expand=True)
 
-        # El modelo recibe la foto completa reducida y en caracteres tan pequeños
-        # confunde 'B' con '8'. Además de las fotos originales se le mandan
-        # recortes ampliados de cada foto para que lea los SN/MAC con más detalle.
-        recortes = self._recortes_ampliados(imagenes)
+                # Al modelo se le manda la foto que ya se descargó (reducida a _PL_LADO_MAX y
+                # en base64) en vez de la URL, para que el proveedor no la vuelva a bajar de
+                # Backblaze a resolución completa. Si no se pudo descargar, va la URL.
+                imagenes_llm = [
+                    self._imagen_a_data_url(img) if img is not None else src
+                    for img, src in zip(imagenes, image_source)
+                ]
+                medir('data_url')
+
+                # El modelo recibe la foto completa reducida y en caracteres tan pequeños
+                # confunde 'B' con '8'. Además de las fotos originales se le mandan
+                # recortes ampliados de cada foto para que lea los SN/MAC con más detalle.
+                recortes = self._recortes_ampliados(imagenes)
+                medir('recortes')
+                # De aquí en adelante solo se leen códigos de barras, que trabajan
+                # en escala de grises: se suelta la foto a color (~40 MB -> ~13 MB).
+                imagenes = [img.convert('L') if img is not None else None
+                            for img in imagenes]
         if recortes:
             prompt += (
                 f"\n\nThe first {len(image_source)} image(s) are the full carton photo(s). "
@@ -1060,6 +1238,7 @@ class Accesos(Accesos):
         raw_text = self._packing_list_llamar_modelo(
             imagenes_llm + recortes, system, prompt, model=model, max_tokens=max_tokens,
             timeout=min(90, deadline - time.monotonic()) if deadline else 90)
+        medir('modelo')
 
         # La respuesta viene con la forma típica de una API tipo OpenAI/OpenRouter:
         # {'choices': [{'message': {'content': <el JSON que pedimos>}}], ...}
@@ -1125,32 +1304,67 @@ class Accesos(Accesos):
             errores.append('No está instalada la lectura de códigos de barras (zxing-cpp): '
                            'las NS/MAC no se verificaron')
         else:
+            medir('post_modelo')
             barcodes = set(lectura['valores'])
             correcciones, sin_verificar = self._packing_list_corregir_con_barcodes(
                 datos, barcodes)
             # La pasada normal no siempre lee todas las barras (las más angostas
             # fallan) y entonces NS/MAC bien leídas por el LLM quedan sin verificar.
-            # Solo en ese caso se hace la lectura intensiva, sobre las fotos ya
-            # enderezadas, y se vuelve a intentar.
-            if sin_verificar and not queda_tiempo():
-                print('>>> ocr_packing_list: sin tiempo para la lectura intensiva')
-            elif sin_verificar:
-                barcodes |= self._leer_barcodes(imagenes, intensivo=True)['valores']
-                extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
-                correcciones += extra
-            # Si siguen faltando (típico de una foto desenfocada), pasada dirigida.
-            if sin_verificar and queda_tiempo():
-                nuevos = self._leer_barcodes_dirigido(imagenes, lectura['orientaciones']) - barcodes
-                print('>>> ocr_packing_list: pasada dirigida, códigos nuevos=', nuevos)
-                if nuevos:
-                    barcodes |= nuevos
-                    extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
-                    correcciones += extra
+            # Solo en ese caso se hace la lectura extra (intensiva y, si siguen
+            # faltando, dirigida), sobre las fotos ya enderezadas. Es CPU otra vez
+            # y ya se tiene la lectura del modelo: si el turno no llega a tiempo se
+            # salta (con las NS/MAC sin verificar como advertencia) en vez de perder
+            # la foto completa. Todo debe acabar _PL_MARGEN_FINAL s antes del límite
+            # para que la foto alcance a entrar.
+            fin = (deadline - self._PL_MARGEN_FINAL) if deadline else None
+            with self._pl_cpu(fin, obligatorio=False) if sin_verificar else nullcontext(False) as turno:
+                if sin_verificar:
+                    medir('espera_cpu_post')
+                # Tiempo para esta foto: su parte de lo que queda entre las que esperan
+                # turno, entre _PL_TIEMPO_BARCODES_EXTRA_MIN y lo que suman las dos
+                # pasadas completas. La intensiva usa hasta la mitad y la dirigida lo
+                # que reste. Con menos de 1 s no se intenta.
+                tope = 0
+                if turno:
+                    ahora = time.monotonic()
+                    tope = 2 * self._PL_TIEMPO_BARCODES_EXTRA
+                    if fin:
+                        sem = getattr(self, '_pl_cpu_sem', None)
+                        otras = sem.opcionales_en_espera() if sem else 0
+                        parte = (fin - ahora) * self._PL_MAX_CPU / (otras + self._PL_MAX_CPU)
+                        tope = min(tope, max(self._PL_TIEMPO_BARCODES_EXTRA_MIN, parte),
+                                   fin - ahora)
+                if sin_verificar and tope < 1:
+                    print('>>> ocr_packing_list: sin turno de CPU para la lectura extra de barras')
+                    errores.append(f'No alcanzó el tiempo para la lectura extra de códigos '
+                                   f'de barras ({len(sin_verificar)} NS/MAC sin verificar)')
+                elif turno:
+                    fin_foto = ahora + tope
+                    print(f'>>> ocr_packing_list: lectura extra de barras, hasta {tope:.1f} s')
 
-            # El código 2D (DataMatrix) del panel trae los PROD ID de todas las
-            # unidades: confirma que la lista está completa y bien leída.
+                    barcodes |= self._leer_barcodes(
+                        imagenes, intensivo=True,
+                        limite=min(ahora + tope / 2, ahora + self._PL_TIEMPO_BARCODES_EXTRA)
+                    )['valores']
+                    medir('barcodes_intensivo')
+                    extra, sin_verificar = self._packing_list_corregir_con_barcodes(
+                        datos, barcodes)
+                    correcciones += extra
+                    # Si siguen faltando (típico de una foto desenfocada), pasada dirigida.
+                    if sin_verificar and time.monotonic() < fin_foto:
+                        nuevos = self._leer_barcodes_dirigido(
+                            imagenes, lectura['orientaciones'],
+                            limite=min(fin_foto, time.monotonic() + self._PL_TIEMPO_BARCODES_EXTRA)
+                        ) - barcodes
+                        medir('barcodes_dirigido')
+                        print('>>> ocr_packing_list: pasada dirigida, códigos nuevos=', nuevos)
+                        if nuevos:
+                            barcodes |= nuevos
+                            extra, sin_verificar = self._packing_list_corregir_con_barcodes(
+                                datos, barcodes)
+                            correcciones += extra
+
             faltantes = []
-            ids_2d = self._leer_codigo_2d(imagenes)
             if ids_2d:
                 extra, avisos_2d, faltantes = self._packing_list_verificar_prod_ids(datos, ids_2d)
                 correcciones += extra
@@ -1170,6 +1384,7 @@ class Accesos(Accesos):
                 except Exception as e:
                     print('>>> ocr_packing_list: segunda lectura falló', e)
                     errores.append(f'No se pudo hacer la segunda lectura con el modelo ({e})'[:300])
+                medir('segunda_lectura')
                 extra, sin_verificar = self._packing_list_corregir_con_barcodes(datos, barcodes)
                 correcciones += extra
                 presentes = {(x.get('prod_id') or '').upper() for x in datos.get('serials') or []}
@@ -1192,6 +1407,8 @@ class Accesos(Accesos):
         if 'huawei' in modelo_series.lower() or 'huawei' in marca_series.lower():
             for serial in datos.get('serials', []):
                 serial['sn'] = self._formatear_sn_huawei(serial.get('sn', ''))
+
+        print(f'>>> tiempos [{nombre}] TOTAL: {time.monotonic() - t_inicio:.2f} s')
 
         if errores:
             return {
@@ -1361,7 +1578,7 @@ class Accesos(Accesos):
         try:
             import io
             import requests
-            from PIL import Image
+            from PIL import Image, ImageOps
         except ImportError as e:
             print('>>> _cargar_imagenes: Pillow no disponible', e)
             return [None] * len(image_source)
@@ -1375,6 +1592,11 @@ class Accesos(Accesos):
                     img = Image.open(io.BytesIO(resp.content))
                 else:
                     img = Image.open(src)
+                # Las fotos del celular guardan los píxeles acostados con la etiqueta
+                # EXIF Orientation (ej. 6) para mostrarlos derechos; PIL no la aplica
+                # sola. Se aplica aquí (giro sin pérdida) para trabajar la foto tal
+                # como se tomó; el enderezado por códigos de barras sigue igual.
+                img = ImageOps.exif_transpose(img)
                 imagenes.append(img.convert('RGB'))
             except Exception as e:
                 print('>>> _cargar_imagenes error en', src, e)
@@ -1432,7 +1654,8 @@ class Accesos(Accesos):
                     recortes.append(self._imagen_a_data_url(rec))
         return recortes
 
-    def _leer_barcodes(self, imagenes: list, intensivo: bool = False) -> dict:
+    def _leer_barcodes(self, imagenes: list, intensivo: bool = False,
+                       limite: float = None) -> dict:
         """
         Decodifica los códigos de barras Code128 de las imágenes del cartón.
         Las barras de cada unidad son pequeñas, por eso se intenta también con la
@@ -1442,6 +1665,9 @@ class Accesos(Accesos):
         otro método de binarización (FixedThreshold). Lee barras que la pasada
         normal no logra (ej. las más angostas), pero tarda ~3 s por foto, por eso
         solo se usa cuando quedaron NS/MAC sin verificar.
+
+        limite: time.monotonic() a partir del cual ya no se empieza otra pasada;
+        se regresa lo leído hasta ahí.
 
         Returns:
             dict con:
@@ -1466,7 +1692,13 @@ class Accesos(Accesos):
             lectura['disponible'] = False
             return lectura
 
+        def agotado():
+            return limite is not None and time.monotonic() > limite
+
         for idx, img in enumerate(imagenes):
+            if agotado():
+                print('>>> _leer_barcodes: se alcanzó el límite de tiempo')
+                break
             if img is None:
                 continue
             giros = Counter()
@@ -1485,9 +1717,18 @@ class Accesos(Accesos):
                            if e == 1 or img.width * img.height * e * e <= self._PL_MPX_BARCODES]
                 for base in bases:
                     for escala in escalas:
+                        if agotado():
+                            break
                         im = base if escala == 1 else base.resize(
                             (int(base.width * escala), int(base.height * escala)), Image.LANCZOS)
                         for binarizador in binarizadores:
+                            if agotado():
+                                break
+                            # La intensiva no repite lo que ya hizo la pasada normal
+                            # (foto sin filtro, x1/x2/x3, LocalAverage): leería lo mismo.
+                            if (intensivo and base is img and escala in (1, 2, 3)
+                                    and binarizador == zxingcpp.Binarizer.LocalAverage):
+                                continue
                             for r in zxingcpp.read_barcodes(
                                     im, formats=zxingcpp.BarcodeFormat.Code128,
                                     binarizer=binarizador):
@@ -1621,7 +1862,8 @@ class Accesos(Accesos):
         top = celdas[-max(1, len(celdas) // 10):]
         return float(np.median([v / (c * c + 1e-6) for v, c in top]))
 
-    def _leer_barcodes_dirigido(self, imagenes: list, orientaciones: list) -> set:
+    def _leer_barcodes_dirigido(self, imagenes: list, orientaciones: list,
+                                limite: float = None) -> set:
         """
         Lectura de Code128 pensada para fotos desenfocadas: en una foto borrosa
         las barras más delgadas (~1.7 px) se funden. Se promedia a lo largo de
@@ -1629,6 +1871,7 @@ class Accesos(Accesos):
         dirección que las cruza y se le da nitidez en esa dirección. Las fotos ya
         vienen enderezadas (barras verticales); si no se supo su orientación se
         prueba también girada 90°. ~1 s por foto. Requiere OpenCV.
+        limite: time.monotonic() a partir del cual ya no se empieza otra pasada.
         """
         try:
             import cv2
@@ -1646,6 +1889,9 @@ class Accesos(Accesos):
             try:
                 for base in variantes:
                     for largo, fx, fuerza, sigma in self._PL_COMBOS_DIRIGIDA:
+                        if limite is not None and time.monotonic() > limite:
+                            print('>>> _leer_barcodes_dirigido: se alcanzó el límite de tiempo')
+                            return valores
                         if base.size * fx > self._PL_MPX_BARCODES:
                             continue
                         im = cv2.blur(base, (1, largo))
