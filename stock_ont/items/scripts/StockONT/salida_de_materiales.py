@@ -296,8 +296,11 @@ class Stock(Stock):
         evita buscar el product_code en el catalogo; los que falten se
         consultan en una sola peticion.
 
-        disponibleQuantity se calcula en lote por almacen de origen con
-        get_stock_by_skus() (stock_ont_utils.py).
+        El disponible se calcula en lote por almacen de origen con
+        get_stock_by_skus() (stock_ont_utils.py). Cada elemento de
+        grouped_by_sku lleva disponibleByWarehouse: {originWarehouse:
+        disponible}, uno por cada almacen desde el que sale el sku, y
+        disponibleQuantity es la suma de esos almacenes. Cada recipient lleva su originWarehouse.
 
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}.
@@ -309,9 +312,10 @@ class Stock(Stock):
 
         # Primera pasada: resolver el almacen/ubicacion de origen de cada
         # registro (una consulta al catalogo por originWarehouse distinto) y
-        # juntar los skus de cada uno. Como grouped_by_sku se agrupa solo por
-        # sku, cada sku toma el almacen del primer registro donde aparece.
-        wh_by_sku = {}
+        # juntar los skus que salen de cada almacen/ubicacion. Un mismo sku
+        # puede salir de varios almacenes: el disponible se calcula por cada
+        # par (sku, almacen) y no con el almacen del primer registro.
+        skus_by_wh = {}
         for registro in registros:
             origin_warehouse = registro.get('originWarehouse')
             if origin_warehouse not in wh_origen_cache:
@@ -320,27 +324,25 @@ class Stock(Stock):
                     self.unlist(info_wh_origen.get(self.stk.WH.f['warehouse'])),
                     self.unlist(info_wh_origen.get(self.stk.WH.f['warehouse_location'])),
                 )
+            skus_wh = skus_by_wh.setdefault(wh_origen_cache[origin_warehouse], set())
             for item in registro.get('items', []):
-                wh_by_sku.setdefault(item.get('sku'), wh_origen_cache[origin_warehouse])
+                if item.get('sku'):
+                    skus_wh.add(item.get('sku'))
 
-        skus_sin_codigo = [sku for sku in wh_by_sku if sku and not product_code_by_sku.get(sku)]
+        all_skus = set().union(*skus_by_wh.values()) if skus_by_wh else set()
+        skus_sin_codigo = [sku for sku in all_skus if not product_code_by_sku.get(sku)]
         if skus_sin_codigo:
             product_code_by_sku.update(self.get_product_code_by_skus(skus_sin_codigo))
 
-        # Un calculo de stock por almacen/ubicacion. Sin almacen o ubicacion
-        # el sku queda en 0: sin esos filtros se sumaria la existencia de
-        # todos los almacenes.
-        skus_by_wh = {}
-        for sku, wh_loc in wh_by_sku.items():
-            skus_by_wh.setdefault(wh_loc, []).append(sku)
-
-        disponible_by_sku = {}
+        # Un calculo de stock por almacen/ubicacion: {(warehouse, location):
+        # {sku: actuals}}. Sin almacen o ubicacion get_stock_by_skus()
+        # regresa {} y el sku queda en 0: sin esos filtros se sumaria la
+        # existencia de todos los almacenes.
+        stock_by_wh = {}
         for (warehouse, location), skus_wh in skus_by_wh.items():
-            stock_wh = self.get_stock_by_skus(
+            stock_by_wh[(warehouse, location)] = self.get_stock_by_skus(
                 {sku: product_code_by_sku.get(sku) for sku in skus_wh}, warehouse, location
             )
-            for sku in skus_wh:
-                disponible_by_sku[sku] = stock_wh.get(sku, 0)
 
         for registro in registros:
             folio = registro.get('folio')
@@ -364,6 +366,10 @@ class Stock(Stock):
                 'stage': registro.get('stage'),
             })
 
+            origin_warehouse = registro.get('originWarehouse')
+            wh_loc = wh_origen_cache[origin_warehouse]
+            stock_wh = stock_by_wh.get(wh_loc) or {}
+
             for item in registro.get('items', []):
                 sku = item.get('sku')
                 quantity = item.get('suggestedQuantity', 0)
@@ -372,18 +378,35 @@ class Stock(Stock):
                     'sku': sku,
                     'name': item.get('name'),
                     'totalQuantity': 0,
-                    'disponibleQuantity': disponible_by_sku.get(sku, 0),
+                    'disponibleQuantity': 0,
+                    'disponibleByWarehouse': {},
                     'recipients': [],
                 })
                 grupo_sku['totalQuantity'] += quantity
+
+                if origin_warehouse not in grupo_sku['disponibleByWarehouse']:
+                    disponible_wh = stock_wh.get(sku, 0)
+                    grupo_sku['disponibleByWarehouse'][origin_warehouse] = disponible_wh
+                    # disponibleQuantity es la suma de los almacenes de origen
+                    # del sku; un almacen/ubicacion se cuenta una sola vez
+                    # aunque dos originWarehouse apunten a el.
+                    whs_contados = grupo_sku.setdefault('_whs_contados', set())
+                    if wh_loc not in whs_contados:
+                        whs_contados.add(wh_loc)
+                        grupo_sku['disponibleQuantity'] += disponible_wh
+
                 grupo_sku['recipients'].append({
                     'folio': folio,
                     'quantity': quantity,
+                    'originWarehouse': origin_warehouse,
                     'recipientType': recipient_type,
                     'name': recipient_name,
                     'finalContratista': final_contratista,
                     'finalLocation': final_location,
                 })
+
+        for grupo_sku in grupos_by_sku.values():
+            grupo_sku.pop('_whs_contados', None)
 
         return {
             'individual': resultados_individual,
