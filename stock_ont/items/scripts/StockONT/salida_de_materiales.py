@@ -157,27 +157,35 @@ class Stock(Stock):
 
         return answers_recipient
 
+    def get_signature_file(self, signature):
+        """
+        Imagen de una firma del payload: el front la manda en
+        `signatureDataUrl`; se acepta tambien `file_url`, que es como la
+        regresa consultar_salida_de_materiales.py.
+        """
+        return signature.get('signatureDataUrl') or signature.get('file_url') or []
+
     def build_answers_delivery(self, delivery_data):
         """
         Arma las respuestas de la seccion `delivery`. `local.signature` y
         `transit.driverSignature` comparten los mismos campos de firma
         (field_delivery_signature / field_delivery_signature_at /
         captured_via / confirmed_by); cual de los dos aplico se distingue
-        despues con `delivery_type` (isForanea). En la entrega local la
-        firma viene en `local.signature.signatureDataUrl` (se acepta tambien
-        `file_url`); en transito, en `transit.driverSignature.file_url`.
+        despues con `delivery_type` (isForanea), y con el mismo isForanea se
+        elige cual leer: el front manda los dos nodos aunque uno venga vacio.
+        La imagen de la firma viene en `signatureDataUrl` (se acepta tambien
+        `file_url`), ver get_signature_file().
         """
         local_data = delivery_data.get('local') or {}
         transit_data = delivery_data.get('transit') or {}
         supervisor_data = delivery_data.get('supervisorReview') or {}
         final_data = delivery_data.get('finalDelivery') or {}
 
-        local_signature = local_data.get('signature') or {}
-        signature_data = local_signature or transit_data.get('driverSignature') or {}
-        if local_signature:
-            signature_file = local_signature.get('signatureDataUrl') or local_signature.get('file_url')
+        if delivery_data.get('isForanea'):
+            signature_data = transit_data.get('driverSignature') or {}
         else:
-            signature_file = signature_data.get('file_url')
+            signature_data = local_data.get('signature') or {}
+        signature_file = self.get_signature_file(signature_data)
         confirmed_at = local_data.get('confirmedAt') or transit_data.get('confirmedAt')
         confirmed_by = local_data.get('confirmedBy') or transit_data.get('confirmedBy')
 
@@ -191,7 +199,7 @@ class Stock(Stock):
             self.f['dispatch_info_by']: delivery_data.get('dispatchInfoSetBy'),
             self.f['delivery_type']: self.format_delivery_type(delivery_data.get('isForanea')),
 
-            self.f['field_delivery_signature']: signature_file or [],
+            self.f['field_delivery_signature']: signature_file,
             self.f['field_delivery_signature_at']: self.format_fecha_evento(signature_data.get('capturedAt')),
             self.f['captured_via']: signature_data.get('capturedVia'),
             self.f['confirmed_by']: confirmed_by,
@@ -212,7 +220,7 @@ class Stock(Stock):
 
             self.f['field_final_delivery_at']: self.format_fecha_evento(final_data.get('confirmedAt')),
             self.f['field_final_delivery_by']: final_data.get('confirmedBy'),
-            self.f['field_final_delivery_signature']: final_signature.get('file_url', []),
+            self.f['field_final_delivery_signature']: self.get_signature_file(final_signature),
             self.f['field_final_delivery_captured_at']: self.format_fecha_evento(final_signature.get('capturedAt')),
             self.f['field_final_delivery_captured_via']: final_signature.get('capturedVia'),
         }
@@ -248,6 +256,35 @@ class Stock(Stock):
             return saved_wh
         return self.find_warehouse_location_catalog(origin_warehouse)
 
+    def build_answers_transportista(self, delivery_data, saved_answers=None):
+        """
+        Guarda el nombre de quien firma en transito (`transit.driverSignature.name`)
+        en el catalogo de Transportistas (obj_ubi_transportista). Si es el
+        mismo nombre ya guardado se reusa sin consultar el catalogo; si no,
+        se busca y, si no existe, se crea en el catalogo (igual que en
+        recibo_de_materiales.py). Si no viene nombre se conserva el ya
+        guardado, porque patch_record reemplaza todos los answers.
+        """
+        saved_transportista = (saved_answers or {}).get(self.f['obj_ubi_transportista']) or {}
+        transit_data = delivery_data.get('transit') or {}
+        driver_signature = transit_data.get('driverSignature') or {}
+        nombre = (driver_signature.get('name') or '').strip()
+
+        if not delivery_data.get('isForanea') or not nombre:
+            return {self.f['obj_ubi_transportista']: saved_transportista} if saved_transportista else {}
+
+        if self.unlist(saved_transportista.get(self.f['field_nombre_transportista'])) == nombre:
+            return {self.f['obj_ubi_transportista']: saved_transportista}
+
+        info_transportista = self.find_transportista_catalog(nombre)
+        if not info_transportista:
+            print(f"ADVERTENCIA: no se encontro el transportista '{nombre}', se crea en catalogo")
+            info_transportista = self.create_transportista_catalog(nombre)
+        if not info_transportista:
+            return {self.f['obj_ubi_transportista']: saved_transportista} if saved_transportista else {}
+
+        return {self.f['obj_ubi_transportista']: info_transportista}
+
     def build_answers_salida(self, saved_answers=None):
         """
         Args:
@@ -272,6 +309,7 @@ class Stock(Stock):
         }
         answers_salida.update(self.build_answers_recipient(self.data.get('recipient', {}) or {}, saved_answers))
         answers_salida.update(self.build_answers_delivery(self.data.get('delivery', {}) or {}))
+        answers_salida.update(self.build_answers_transportista(self.data.get('delivery', {}) or {}, saved_answers))
         answers_salida.update(self.build_answers_calculation(self.data.get('calculation')))
 
         # print('answers_salida =', simplejson.dumps(answers_salida, indent=4))

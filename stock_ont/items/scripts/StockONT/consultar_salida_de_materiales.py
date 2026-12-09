@@ -483,7 +483,9 @@ class Stock(Stock):
                     'ine': row.get(self.f['field_delivery_ev_ine'], []),
                     'license': row.get(self.f['field_delivery_ev_license'], []),
                 },
-                'driverSignature': signature,
+                'driverSignature': dict(signature, name=self.unlist(
+                    (row.get(self.f['obj_ubi_transportista']) or {}).get(self.f['field_nombre_transportista'])
+                ) or ''),
                 'confirmedAt': confirmed_at,
                 'confirmedBy': confirmed_by,
             }

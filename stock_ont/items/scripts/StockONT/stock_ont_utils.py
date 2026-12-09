@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import sys, simplejson, random, requests
 from copy import deepcopy
+from datetime import datetime
 from pytz import timezone, utc
 
 sys.path.append('/srv/scripts/addons/modules/accesos/items/scripts/Accesos')
@@ -526,15 +527,31 @@ class Stock(Stock):
         print('+++ Importado desde Stock Utils = ',self.stk.NUEVA_VARIABLE)
         stop
 
-    def format_fecha_evento(self, val):
-        if not val:
-            return val
-        if not "T" in val:
+    def format_fecha_evento(self, val, tz_name='America/Monterrey'):
+        """
+        Convierte una fecha ISO 8601 del payload ("YYYY-MM-DDTHH:MM:SS[.fff]")
+        al formato de la forma ("YYYY-MM-DD HH:MM:SS"). Si trae zona horaria
+        ("Z" o un offset como "-06:00"), se convierte a America/Monterrey;
+        si no trae, se toma como que ya esta en hora local y solo se le da
+        formato. Lo que no tenga "T" o no se pueda interpretar se regresa
+        igual (o solo con el formato, sin convertir).
+        """
+        if not val or not isinstance(val, str) or "T" not in val:
             return val
 
-        fecha, hora = val.split("T")
-        hora = hora.split(".")[0]
-        return f"{fecha} {hora}"
+        fecha, hora = val.split("T", 1)
+        if not (hora.endswith('Z') or '+' in hora or '-' in hora):
+            return f"{fecha} {hora.split('.')[0]}"
+
+        # Se quitan los milisegundos antes de parsear: fromisoformat no acepta
+        # cualquier numero de decimales en todas las versiones de Python.
+        offset = 'Z' if hora.endswith('Z') else hora[max(hora.rfind('+'), hora.rfind('-')):]
+        hora_sin_tz = hora[:len(hora) - len(offset)].split('.')[0]
+        try:
+            fecha_utc = datetime.fromisoformat(f"{fecha}T{hora_sin_tz}{'+00:00' if offset == 'Z' else offset}")
+        except ValueError:
+            return f"{fecha} {hora_sin_tz}"
+        return fecha_utc.astimezone(timezone(tz_name)).strftime('%Y-%m-%d %H:%M:%S')
 
     def format_created_at(self, created_at, str_format='%Y-%m-%d %H:%M:%S'):
         """
