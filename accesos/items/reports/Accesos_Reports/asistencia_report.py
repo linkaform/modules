@@ -766,14 +766,17 @@ class Accesos(Accesos):
                         p_fin = (solicitud.get('hora_fin') or '')[:5]
                         if p_ini and p_fin and p_ini <= jornada['hora_entrada'][:5] < p_fin:
                             llegada_permitida = p_fin
-                    # Permisos por horas y home office no tapan un check-in de ese día
+                    # Permisos por horas, home office y asuetos no tapan un check-in de ese día
                     manda_checkin = solicitud and fecha in dias_info and (
-                        solicitud.get('parcial') or solicitud.get('tipo') in tipos_con_checkin
+                        asueto or solicitud.get('parcial') or solicitud.get('tipo') in tipos_con_checkin
                     )
 
-                    # El descanso gana; luego la solicitud autorizada; luego el check-in
+                    # El descanso gana; luego el asueto sin check-in (gana sobre vacaciones y demás
+                    # solicitudes); luego la solicitud autorizada; luego el check-in
                     if dias_libres and dia_es in dias_libres:
                         status = "dia_libre"
+                    elif asueto and fecha not in dias_info:
+                        status = "asueto"
                     elif solicitud and not manda_checkin:
                         tipo_dia_libre = solicitud.get('tipo')
                         status = tipo_dia_libre_status.get(tipo_dia_libre, tipo_dia_libre)
@@ -796,8 +799,6 @@ class Accesos(Accesos):
                                 status = "sin_salida"
                             elif status == "presente":
                                 status = "en_turno"
-                    elif asueto:
-                        status = "asueto"
                     elif fecha_dia < hoy:
                         status = "falta"
                     elif es_hoy:
