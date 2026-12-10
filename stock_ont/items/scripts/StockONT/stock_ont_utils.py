@@ -28,6 +28,7 @@ class Stock(Stock):
 
         self.FORM_ID_SALIDAS = 179244
         self.FORM_ID_VALES_MATERIALES = 130402
+        self.FORM_ID_AREAS_VALES_AUTOMATICOS = 198151
 
         self.FORMS_ID_FTTH = [11044, 16343, 21954, 21953, 147977]
         self.FORMS_ID_COBRE = [10540, 25927, 25928, 25929, 147978]
@@ -232,6 +233,9 @@ class Stock(Stock):
             'field_salida_folio_vale': '6ac719fefced217e102d49cd',
             # Comentarios del proceso de entrega (folios generados o errores)
             'field_salida_comentarios_entrega': '6b129c2a955c25fb16980a91',
+
+            ### Campos para la forma Areas vales automaticos ###
+            'field_vale_auto_area': '6b188429847a6d5579998d2d',
         })
 
         # Esto lo debería jalar de accesos_utils
