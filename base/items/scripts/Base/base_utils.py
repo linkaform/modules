@@ -123,6 +123,18 @@ class Base(Base):
                 'catalogs': [catalog('empleados'), catalog('areas_de_las_ubicaciones'), catalog('especialidades')],
                 'scripts': [sdk('tareas_sdk')],
             },
+            # Operaciones > Solicitudes (spec operaciones-013): las solicitudes de apoyo son tareas de
+            # otros tipos, así que la pantalla usa la misma forma y el mismo script que Tareas, con su
+            # propia key para que una oficina pida apoyo sin entrar a Tareas. Sanic ofrece y deja crear
+            # solo los tipos de solicitud a quien tiene esta key y no `operaciones`. Se comparte lo mínimo:
+            # la forma (el alta se escribe con el JWT de quien pide, para que el creador sea él) y los
+            # catálogos de los dos bloques que el backend le escribe al registro, Responsable (el que la
+            # cuenta pone por defecto) y Lugar (la Oficina). Especialidades no: una solicitud no la lleva.
+            'solicitudes': {
+                'forms': [form('tareas')],
+                'catalogs': [catalog('empleados'), catalog('areas_de_las_ubicaciones')],
+                'scripts': [sdk('tareas_sdk')],
+            },
         }
 
         # Cada script se comparte junto con su gemelo *_sdk (Sanic). getattr: la imagen
