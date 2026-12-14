@@ -91,6 +91,10 @@ if __name__ == "__main__":
         response = acceso_obj.get_areas_by_locations(locations)
     elif option == 'extends_date_of_pass':
         response = acceso_obj.extends_date_of_pass(qr_code, update_obj)
+    elif option == 'autorizar_pase':
+        response = acceso_obj.autorizar_pase(data.get('pase_id') or qr_code)
+    elif option == 'rechazar_pase':
+        response = acceso_obj.rechazar_pase(data.get('pase_id') or qr_code, data.get('motivo', ''))
     else :
         response = {"msg": "Empty"}
     acceso_obj.HttpResponse({"data":response})
