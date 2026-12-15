@@ -97,11 +97,20 @@ class Accesos(Accesos):
             "field": f"answers.{self.incidence_fields['prioridad_incidencia']}"
         }
 
-    @get_mongo_distinct_list
     def get_incidencias_tipo(self):
+        # El incidente vive en el catálogo; el campo suelto solo lo traen registros viejos.
+        query = {"deleted_at": {"$exists": False}, "form_id": self.BITACORA_INCIDENCIAS}
+        f = self.incidence_fields
+        tipos = set()
+        for field in (f"answers.{f['incidencia_catalog']}.{f['incidencia']}", f"answers.{f['incidencia']}"):
+            tipos.update(str(i) for i in self.cr.distinct(field, query) if i not in (None, ''))
+        return sorted(tipos)
+
+    @get_mongo_distinct_list
+    def get_incidencias_categoria(self):
         return {
             "form_id": self.BITACORA_INCIDENCIAS,
-            "field": f"answers.{self.incidence_fields['incidencia']}"
+            "field": f"answers.{self.incidence_fields['incidencia_catalog']}.{self.incidence_fields['categoria']}"
         }
 
     @get_mongo_distinct_list
@@ -142,6 +151,20 @@ class Accesos(Accesos):
         return {
             "form_id": self.CONCESSIONED_ARTICULOS,
             "field": f"answers.{self.cons_f['grupo_equipos']}.{self.cons_f['nombre_equipo']}"
+        }
+
+    @get_mongo_distinct_list
+    def get_cons_creado_por(self):
+        return {
+            "form_id": self.CONCESSIONED_ARTICULOS,
+            "field": "user_name"
+        }
+
+    @get_mongo_distinct_list
+    def get_notas_creado_por(self):
+        return {
+            "form_id": self.ACCESOS_NOTAS,
+            "field": "created_by_name"
         }
 
     @get_mongo_distinct_list
@@ -398,6 +421,7 @@ class Accesos(Accesos):
     def get_filters_incidencias(self):
         estatuses = self.get_incidencias_estatus()
         tipos     = self.get_incidencias_tipo()
+        categorias = sorted(self.get_incidencias_categoria())
         reportado_por = self.get_employees_names()
         areas = self.get_areas()
         # Orden de menor a mayor gravedad; valores fuera de la escala actual (registros viejos) van al final.
@@ -436,6 +460,13 @@ class Accesos(Accesos):
                 "label": "Incidente",
                 "type": "multiselect",
                 "options": [{"label": i, "value": i} for i in tipos]
+            },
+            {
+                "defaultDisplayOpen": True,
+                "key": "categoria",
+                "label": "Categoría",
+                "type": "multiselect",
+                "options": [{"label": i, "value": i} for i in categorias]
             },
             {
                 "defaultDisplayOpen": False,
@@ -554,6 +585,7 @@ class Accesos(Accesos):
         reportado_por = self.get_employees_names()
         areas = self.get_areas()
         categoria = self.get_cons_categoria()
+        creado_por = self.get_cons_creado_por()
 
         return [
             {
@@ -575,7 +607,7 @@ class Accesos(Accesos):
                 "key": "created_by",
                 "label": "Creado por ",
                 "type": "multiselect",
-                "options": [{"label": i, "value": i} for i in reportado_por]
+                "options": [{"label": i, "value": i} for i in creado_por]
             },
             {
                 "defaultDisplayOpen": False,
@@ -647,7 +679,8 @@ class Accesos(Accesos):
         ]
         
     def get_filters_notas(self):
-        reportado_por = self.get_employees_names()
+        # "Creado por" compara contra quien creó la nota, no contra el catálogo de empleados.
+        reportado_por = self.get_notas_creado_por()
         estatus = self.get_notas_estatus()
         return [
             {

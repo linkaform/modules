@@ -49,6 +49,9 @@ if __name__ == "__main__":
     nombre_suplente=data.get("nombre_suplente","")
     guard_id=data.get("guard_id","")
     dynamic_filters=data.get("dynamic_filters",{})
+    # Buscador avanzado (ver Accesos.bitacora_search_fields).
+    facets = data.get("facets", [])
+    candidates = data.get("candidates", [])
     roles=data.get("roles",[])
     #-FUNCTIONS
     print('option', option)
@@ -60,7 +63,12 @@ if __name__ == "__main__":
     elif option == 'assing_gafete':
         response = acceso_obj.assing_gafete(data_gafete, id_bitacora, tipo_movimiento)
     elif option == 'list_bitacora2':
-        response = acceso_obj.get_list_bitacora(location,  area, prioridades=prioridades, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, dynamic_filters=dynamic_filters, limit=limit, offset=offset)
+        response = acceso_obj.get_list_bitacora(location,  area, prioridades=prioridades, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, dynamic_filters=dynamic_filters, limit=limit, offset=offset, facets=facets, desglose=data.get('desglose', ''))
+    elif option == 'get_search_fields':
+        response = acceso_obj.get_search_fields_bitacora()
+    elif option == 'get_search_counts':
+        locs = data.get("locations") or location
+        response = acceso_obj.get_search_counts_bitacora(locs, area, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, facets=facets, candidates=candidates)
     elif option == 'get_user_booths':
         response = acceso_obj.get_user_booths_availability(turn_areas=turn_areas)
     elif option == 'get_boot_guards' or option == 'guardias_de_apoyo':
@@ -87,16 +95,13 @@ if __name__ == "__main__":
         response = acceso_obj.get_lista_pase(location=location, inActive=inActive, area=area or data.get('caseta'))
     elif option == 'do_out':
         # used
-        response = acceso_obj.do_out(qr_code, location, area, gafete_id, record_id)
+        response = acceso_obj.do_out(qr_code, location, area, gafete_id, record_id, comentarios=data.get('comentarios', []))
     elif option == 'do_access':
         # used
         response = acceso_obj.do_access(qr_code, location, area, data)
     elif option == 'update_bitacora_entrada':
         # used
         response = acceso_obj.update_bitacora_entrada(data, record_id=record_id)
-    elif option == 'update_bitacora_entrada_many':
-        # used
-        response = acceso_obj.update_bitacora_entrada_many(data, record_id=record_id)
     elif option == 'notes_guard':
         response = acceso_obj.get_guard_notes(location, booth)
     elif option == 'vehiculo_tipo':

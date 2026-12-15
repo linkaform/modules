@@ -77,24 +77,38 @@ if __name__ == "__main__":
     template_id = data.get('template_id')
     name_pdf = data.get('name_pdf')
     estatus = data.get('estatus')
+    # Buscador avanzado: con limit el listado viene paginado.
+    limit = data.get("limit")
+    skip = data.get("skip", 0)
+    facets = data.get("facets", [])
+    candidates = data.get("candidates", [])
+    locs = data.get("locations") or location
 
     print('option', option)
     if option == 'nueva_incidencia':
         response = acceso_obj.create_incidence(data_incidence)
     elif option == 'get_incidences':
-        response = acceso_obj.get_list_incidences(location, area, prioridades= prioridades, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, status=estatus)
+        response = acceso_obj.get_list_incidences(locs, area, prioridades= prioridades, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, status=estatus, limit=limit, skip=skip, facets=facets)
+    elif option == 'get_search_fields':
+        response = acceso_obj.get_search_fields_incidencias()
+    elif option == 'get_search_counts':
+        response = acceso_obj.get_search_counts_incidencias(locs, area, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, status=estatus or data.get("status"), facets=facets, candidates=candidates)
     elif option == 'update_incidence':
         response = acceso_obj.update_incidence(data_incidence_update, folio)
     elif option == 'update_incidence_seguimiento':
         response = acceso_obj.update_incidence_seguimiento(folio=folio, incidencia_grupo_seguimiento=seguimientos, estatus=estatus)
     elif option == 'delete_incidence':
         response = acceso_obj.delete_incidence(folio)
+    elif option == 'get_incidence_permissions':
+        response = acceso_obj.get_incidence_permissions()
     elif option == 'catalogo_area_empleado':
         response = acceso_obj.catalogo_config_area_empleado(bitacora='Incidencias', location=location)
     elif option == 'catalogo_incidencias':
         response = acceso_obj.catalogo_incidencias(cat=cat,sub_cat=sub_cat)
     elif option == 'get_pdf':
         response = acceso_obj.get_pdf(qr_code=qr_code, template_id=template_id)
+    elif option == 'get_pdf_incidencia':
+        response = acceso_obj.get_pdf_incidencia(qr_code=qr_code, name_pdf=name_pdf)
     else :
         response = {"msg": "Empty"}
     acceso_obj.HttpResponse({"data":response})
