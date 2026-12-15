@@ -91,6 +91,15 @@ if __name__ == "__main__":
         response = acceso_obj.get_areas_by_locations(locations)
     elif option == 'extends_date_of_pass':
         response = acceso_obj.extends_date_of_pass(qr_code, update_obj)
+    elif option == 'autorizar_pase':
+        response = acceso_obj.autorizar_pase(data.get('pase_id') or qr_code)
+    elif option == 'rechazar_pase':
+        response = acceso_obj.rechazar_pase(data.get('pase_id') or qr_code, data.get('motivo', ''))
+    #! user_id del JWT de quien llama, nunca del payload: nadie registra su token en la bandeja de otro
+    elif option == 'save_push_token':
+        response = acceso_obj.guardar_push_token(acceso_obj.user.get('user_id'), data.get('token'), data.get('platform', ''))
+    elif option == 'delete_push_token':
+        response = acceso_obj.borrar_push_token(acceso_obj.user.get('user_id'), data.get('token'))
     else :
         response = {"msg": "Empty"}
     acceso_obj.HttpResponse({"data":response})
