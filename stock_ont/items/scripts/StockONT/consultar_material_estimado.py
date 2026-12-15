@@ -15,7 +15,7 @@ confirmar que sean los correctos para la forma/catalogos de Accesos que
 disparen este script (marcados con TODO donde no hay una forma equivalente
 clara en el original).
 """
-import sys, pyexcel
+import sys, re, itertools, pyexcel
 from linkaform_api import settings
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
@@ -39,8 +39,19 @@ class Stock(Stock):
 
         self.process_outputs = self.data.get('tipo_reporte') == 'vale_por_contratista'
 
+        # Salida por tecnico (ver split_folios_by_tecnico()): catalogo de Locations
+        # (se consulta al primer uso) y tecnicos de las OS que no son Location del contratista.
+        self._locations_by_warehouse = None
+        self.tecnicos_sin_location = []
+        # Location por default de las Salidas (ver salida_de_materiales.py); como filtro equivale a no filtrar
+        self.LOCATION_DEFAULT = 'Almacen Fibra'
+
         # form_id / catalog_id (iguales a crear_vales_de_materiales.py)
         self.CATALOG_ID_SKU = 133015 # Este ya está OK en Prod y Preprod.
+        # Catalogo de COPES (mismo que get_copes_to_filter() en stock_ont_utils.py)
+        self.CATALOG_ID_COPES = 46944
+        self.FIELD_COPES_AREA = '5d641731ddd3adcc24778a9c'           # AREA (la que se guarda en la OS)
+        self.FIELD_COPES_AREA_ALMACEN = '6923bec17d1ad7bfa869dc59'   # Areas Almacen (la que manda el Front)
         self.FORM_ID_EXP_TECNICOS = 63122
 
         self.map_form_name = {
@@ -291,13 +302,52 @@ class Stock(Stock):
                 return supervisor
         return None
 
-    def get_forms_by_tecnologia(self, tecnologia):
-        if not tecnologia or len(tecnologia) > 1:
-            return self.FORMS_ID_FTTH + self.FORMS_ID_COBRE
-        str_tecnologia = self.unlist(tecnologia)
-        return self.FORMS_ID_FTTH if str_tecnologia == 'fibra' else self.FORMS_ID_COBRE
+    def normalizar_tecnologias(self, tecnologia):
+        """
+        Tecnologias pedidas como set de {'fibra', 'cobre'}. Acepta un string
+        (Front) o una lista (checkbox de la forma); "all", vacio o las dos
+        juntas equivalen a todas. Los valores no reconocidos se regresan aparte.
 
-    def get_records_orden_de_servicio(self, desde, hasta, tecnologia, conexiones=None, copes=None, expedientes=None):
+        Returns:
+            tuple[set[str], list[str]]: (tecnologias, valores no validos)
+        """
+        tecnologias, no_validos = set(), []
+        for valor in self.as_list(tecnologia):
+            valor = valor.strip().lower() if isinstance(valor, str) else valor
+            if valor in ('', 'all'):
+                return {'fibra', 'cobre'}, []
+            if valor in ('fibra', 'cobre'):
+                tecnologias.add(valor)
+            else:
+                no_validos.append(valor)
+        return tecnologias or {'fibra', 'cobre'}, no_validos
+
+    def get_tecnologia_filtro(self):
+        """
+        Filtro `tecnologia` del Front: "fibra", "cobre", "all" o vacio (= all).
+        Solo se consultan las formas de Orden de Servicio de esa tecnologia
+        (ver get_forms_by_tecnologia()).
+
+        Returns:
+            tuple[set[str], str|None]: (tecnologias, mensaje de error)
+        """
+        tecnologias, no_validos = self.normalizar_tecnologias(self.data.get('tecnologia'))
+        if no_validos:
+            lista = ', '.join(f'"{v}"' for v in no_validos)
+            return tecnologias, f'Tecnología no válida: {lista}. Se acepta "fibra", "cobre" o "all"'
+        return tecnologias, None
+
+    def get_forms_by_tecnologia(self, tecnologia):
+        """ Formas de Orden de Servicio de la(s) tecnologia(s) (ver normalizar_tecnologias()). """
+        tecnologias, _ = self.normalizar_tecnologias(tecnologia)
+        forms = []
+        if 'fibra' in tecnologias:
+            forms += self.FORMS_ID_FTTH
+        if 'cobre' in tecnologias:
+            forms += self.FORMS_ID_COBRE
+        return forms
+
+    def get_records_orden_de_servicio(self, desde, hasta, tecnologia, conexiones=None, copes=None, expedientes=None, areas=None, tecnicos=None):
         print(f'... consultando OS desde {desde} hasta {hasta}')
         """
         Consulta los registros de Orden de Servicio dentro del periodo indicado y los agrupa por conexion.
@@ -375,6 +425,20 @@ class Stock(Stock):
             match_query['connection_id'] = {'$in': conexiones}
         if copes:
             match_query[f'answers.{f["cope"]}'] = {'$in': copes}
+        if areas:
+            # En la OS el area se guarda en valor interno: "SAN LUIS POTOSI" -> "san_luis_potosi"
+            match_query[f'answers.{f["area"]}'] = {'$in': [a.lower().replace(' ', '_') for a in areas]}
+        if tecnicos:
+            # El nombre del tecnico puede venir con espacios de mas o en minusculas en la OS.
+            # Va en $and porque match_query ya tiene un $or (fechas).
+            regex_tecnicos = [
+                re.compile(r'^\s*' + r'\s+'.join(re.escape(p) for p in t.split()) + r'\s*$', re.IGNORECASE)
+                for t in tecnicos
+            ]
+            match_query.setdefault('$and', []).append({'$or': [
+                {'answers.f1054000a02000000000fa04': {'$in': regex_tecnicos}},
+                {'answers.59e1280bb43fdd7cd6fc9f63': {'$in': regex_tecnicos}},
+            ]})
 
         # print('+++ +++ +++ match_query =',match_query)
 
@@ -444,7 +508,7 @@ class Stock(Stock):
         """
         grupo_conexiones, email_id_expediente = {}, {}
         folios_reclamados_y_expediente = {'reclamados': 0, 'por_expediente': 0}
-        default_location = 'Almacen Fibra'
+        default_location = self.LOCATION_DEFAULT
 
         for orden_servicio in records_orden_servicio:
             email_o_expediente = orden_servicio.get('_id', {}).get('connection_email')
@@ -527,21 +591,323 @@ class Stock(Stock):
             if r.get(self.field_id_catalog_id_user)
         }
 
-    def get_filtro_contratista(self, nombre_contratista, dict_contratistas):
+    def as_list(self, valor):
+        """ Valor del payload como lista: un string suelto -> [string], None/'' -> []. """
+        if not valor:
+            return []
+        if isinstance(valor, (list, tuple, set)):
+            return list(valor)
+        return [valor]
+
+    def get_filtro_payload(self, *keys):
         """
-        Obtiene los id_user del contratista (por nombre, en el catalogo de
+        Junta en una lista los valores del payload de todas las `keys` (cada
+        una puede venir como lista o como un solo string), en orden.
+        """
+        valores = []
+        for key in keys:
+            valores.extend(self.as_list(self.data.get(key)))
+        return valores
+
+    def limpiar_contratistas(self, nombres):
+        """ Nombres de contratista sin espacios en las orillas, sin vacios ni repetidos, en orden. """
+        contratistas = []
+        for nombre in nombres:
+            nombre = nombre.strip() if isinstance(nombre, str) else None
+            if nombre and nombre not in contratistas:
+                contratistas.append(nombre)
+        return contratistas
+
+    def limpiar_tecnicos(self, nombres):
+        """
+        Tecnicos normalizados (normalizar_tecnico()), sin repetidos. "Almacen
+        Fibra" se ignora: es la Location por default, equivale a no filtrar.
+        """
+        location_default = self.normalizar_tecnico(self.LOCATION_DEFAULT)
+        tecnicos = []
+        for nombre in nombres:
+            nombre = self.normalizar_tecnico(nombre)
+            if nombre and nombre != location_default and nombre not in tecnicos:
+                tecnicos.append(nombre)
+        return tecnicos
+
+    def get_filtro_recipients(self):
+        """
+        Filtro de contratistas / tecnicos que manda el Front, en uno de dos formatos:
+
+        - `recipients` (nuevo, mismos nombres que recipient de cada vale):
+              [{"finalContratista": "Contratista X"},
+               {"finalContratista": "Tecnicos PC Carso", "finalLocation": "JUAN PEREZ"}]
+          Cada contratista lleva sus propios tecnicos. Sin finalLocation (o con
+          "Almacen Fibra") se toman todas sus OS. finalLocation solo se acepta
+          para contratistas de tecnicos propios (su Salida va por tecnico).
+        - Listas sueltas (formato anterior, por compatibilidad): `finalContratista`
+          / `contratistas` / `contratista` y `finalLocation` / `tecnicos`. Los
+          tecnicos aplican a todos los contratistas, como antes.
+
+        Si viene `recipients` se ignoran las listas sueltas.
+
+        Return:
+            dict: {
+                grupos: [{contratistas, tecnicos}]  -> una consulta de OS por grupo,
+                contratistas: list[str]             -> todos los contratistas pedidos,
+                tecnicos: list[str]                 -> todos los tecnicos pedidos,
+                tecnicos_por_contratista: dict|None -> None = los tecnicos aplican a todos,
+                error: str|None,
+            }
+        """
+        recipients = self.data.get('recipients')
+        if recipients:
+            return self.build_filtro_por_recipients(self.as_list(recipients))
+
+        contratistas = self.limpiar_contratistas(self.get_filtro_payload('finalContratista', 'contratistas', 'contratista'))
+        tecnicos = self.limpiar_tecnicos(self.get_filtro_payload('finalLocation', 'tecnicos'))
+        return {
+            'grupos': [{'contratistas': contratistas, 'tecnicos': tecnicos}],
+            'contratistas': contratistas,
+            'tecnicos': tecnicos,
+            'tecnicos_por_contratista': None,
+            'error': None,
+        }
+
+    def build_filtro_por_recipients(self, recipients):
+        """
+        Arma el filtro de get_filtro_recipients() a partir de `recipients`.
+        Se separan en dos grupos, una consulta de OS cada uno:
+            - con tecnico: contratistas con finalLocation, filtrados por sus tecnicos.
+            - completos: contratistas sin finalLocation (o "Almacen Fibra"), todas sus OS.
+        Un contratista que viene en los dos grupos se queda solo en completos
+        (todas sus OS ya incluyen las de sus tecnicos); si estuviera en las dos
+        consultas, sus OS se sumarian dos veces.
+        """
+        completos, tecnicos_por_contratista, errores = [], {}, []
+        for recipient in recipients:
+            if not isinstance(recipient, dict):
+                errores.append(f'Elemento de recipients no válido: {recipient}')
+                continue
+
+            nombres = self.limpiar_contratistas(self.as_list(recipient.get('finalContratista')))
+            if not nombres:
+                errores.append('Cada elemento de recipients debe traer finalContratista')
+                continue
+
+            tecnicos = self.limpiar_tecnicos(self.as_list(recipient.get('finalLocation')))
+            for nombre in nombres:
+                if not tecnicos:
+                    if nombre not in completos:
+                        completos.append(nombre)
+                elif self.classify_recipient_type(nombre) != 'tecnico_propio':
+                    errores.append(
+                        f'"{nombre}" no es de técnicos propios: su Salida va a "{self.LOCATION_DEFAULT}", '
+                        f'no se puede filtrar por finalLocation'
+                    )
+                else:
+                    lista = tecnicos_por_contratista.setdefault(nombre, [])
+                    lista.extend(t for t in tecnicos if t not in lista)
+
+        for nombre in completos:
+            tecnicos_por_contratista.pop(nombre, None)
+
+        con_tecnico = list(tecnicos_por_contratista)
+        todos_tecnicos = []
+        for tecnicos in tecnicos_por_contratista.values():
+            todos_tecnicos.extend(t for t in tecnicos if t not in todos_tecnicos)
+
+        grupos = []
+        if con_tecnico:
+            grupos.append({'contratistas': con_tecnico, 'tecnicos': todos_tecnicos})
+        if completos:
+            grupos.append({'contratistas': completos, 'tecnicos': []})
+
+        return {
+            'grupos': grupos,
+            'contratistas': con_tecnico + completos,
+            'tecnicos': todos_tecnicos,
+            'tecnicos_por_contratista': tecnicos_por_contratista,
+            'error': '; '.join(errores) if errores else None,
+        }
+
+    def get_tecnicos_de_contratista(self, filtro, nombre_contratista):
+        """
+        Tecnicos a filtrar en las OS de un contratista (ver split_folios_by_tecnico()).
+        Con `recipients` son solo los suyos (vacia = todos); con el formato
+        anterior, los mismos para todos los contratistas.
+        """
+        if filtro['tecnicos_por_contratista'] is None:
+            return filtro['tecnicos']
+        return filtro['tecnicos_por_contratista'].get(nombre_contratista, [])
+
+    def get_contratistas_filtro(self):
+        """
+        Todos los contratistas pedidos por el Front (ver get_filtro_recipients()).
+
+        Return:
+            list[str]: nombres a filtrar; vacia = sin filtro (todos).
+        """
+        return self.get_filtro_recipients()['contratistas']
+
+    def get_areas_filtro(self):
+        """
+        Areas Almacen que manda el Front (`areas`, lista o un solo string), cada
+        una normalizada con normalizar_area() ("san_luis_potosi" -> "SAN LUIS POTOSI").
+        No se filtran directo en las OS: se traducen a las AREA de la OS con
+        get_areas_os_by_areas_almacen().
+
+        Return:
+            list[str]: areas normalizadas; vacia = sin filtro (todas).
+        """
+        areas = []
+        for area in self.as_list(self.data.get('areas')):
+            area = self.normalizar_area(area) if isinstance(area, str) else ''
+            if area and area not in areas:
+                areas.append(area)
+        return areas
+
+    def get_areas_os_by_areas_almacen(self, areas_almacen):
+        """
+        Traduce las Areas Almacen del Front a las AREA de las Ordenes de
+        Servicio usando el catalogo de COPES: se toman los COPES cuyo campo
+        Areas Almacen es alguna de `areas_almacen` y se junta su campo AREA,
+        que es el que se filtra en la OS.
+
+        Se compara en Python con normalizar_area() (y no en el query del
+        catalogo) para no depender de como se guarda cada campo: valor interno
+        "san_luis_potosi", texto "San Luis Potosi" o lista.
+
+        Args:
+            areas_almacen (list[str]): areas normalizadas (get_areas_filtro()).
+        Returns:
+            tuple[list[str], list[str]]: (AREA normalizadas para la OS,
+            Areas Almacen sin ningun COPE en el catalogo)
+        """
+        if not areas_almacen:
+            return [], []
+
+        records_copes = self.lkf_api.search_catalog(self.CATALOG_ID_COPES, jwt_settings_key='JWT_ADMIN')
+
+        areas_os, encontradas = [], set()
+        for record in records_copes:
+            areas_record = {
+                self.normalizar_area(a) for a in self.as_list(record.get(self.FIELD_COPES_AREA_ALMACEN))
+                if isinstance(a, str)
+            }
+            coinciden = areas_record & set(areas_almacen)
+            area_os = self.unlist(record.get(self.FIELD_COPES_AREA))
+            area_os = self.normalizar_area(area_os) if isinstance(area_os, str) else ''
+            if not coinciden or not area_os:
+                continue
+            encontradas |= coinciden
+            if area_os not in areas_os:
+                areas_os.append(area_os)
+
+        no_encontradas = [a for a in areas_almacen if a not in encontradas]
+        print(f'... areas almacen {areas_almacen} -> areas OS {areas_os}')
+        return areas_os, no_encontradas
+
+    def get_tecnicos_filtro(self):
+        """
+        Todos los tecnicos pedidos por el Front (ver get_filtro_recipients()),
+        normalizados. Aunque en el payload se llamen `finalLocation`, se comparan
+        contra el Tecnico de la OS, no contra cualquier Location del catalogo.
+
+        Return:
+            list[str]: nombres normalizados; vacia = sin filtro (todos).
+        """
+        return self.get_filtro_recipients()['tecnicos']
+
+    def normalizar_tecnico(self, nombre):
+        """ Nombre de tecnico para comparar: MAYUSCULAS y sin espacios de mas. """
+        return ' '.join(nombre.split()).upper() if isinstance(nombre, str) else ''
+
+    def get_locations_by_warehouse(self):
+        """
+        Locations del catalogo Warehouse Location Destination por Warehouse:
+        {warehouse: {LOCATION_NORMALIZADA: location_como_esta_en_el_catalogo}}.
+        Se consulta una sola vez por ejecucion.
+        """
+        if self._locations_by_warehouse is None:
+            self._locations_by_warehouse = {}
+            for record in self.lkf_api.search_catalog(self.CATALOG_ID_WH_LOCATIONS_DEST):
+                warehouse = self.unlist(record.get(self.f['field_wh_name_almacen_destino']))
+                location = self.unlist(record.get(self.f['field_location_almacen_destino']))
+                if warehouse and location:
+                    self._locations_by_warehouse.setdefault(warehouse, {})[self.normalizar_tecnico(location)] = location
+        return self._locations_by_warehouse
+
+    def split_folios_by_tecnico(self, folios_os, nombre_contratista, tecnicos_filtro):
+        """
+        Reparte las OS de una conexion de tecnicos propios por su Tecnico, que es
+        la Location del contratista en el catalogo Warehouse Location Destination.
+        Las OS cuyo tecnico no es Location del contratista se descartan y se
+        acumulan en self.tecnicos_sin_location.
+
+        Returns:
+            dict: {location: [OS, ...]}
+        """
+        locations = self.get_locations_by_warehouse().get(nombre_contratista, {})
+        folios_by_location, sin_location = {}, {}
+        for orden in folios_os:
+            tecnico = self.normalizar_tecnico(orden.get('tecnico'))
+            # Red de seguridad: solo los tecnicos solicitados (el query ya viene filtrado)
+            if tecnicos_filtro and tecnico not in tecnicos_filtro:
+                continue
+            location = locations.get(tecnico)
+            if location:
+                folios_by_location.setdefault(location, []).append(orden)
+            else:
+                sin_location[tecnico] = sin_location.get(tecnico, 0) + 1
+
+        for tecnico, ordenes_count in sin_location.items():
+            reporte = next((r for r in self.tecnicos_sin_location
+                            if r['contratista'] == nombre_contratista and r['tecnico'] == tecnico), None)
+            if reporte:
+                reporte['ordenesCount'] += ordenes_count
+            else:
+                self.tecnicos_sin_location.append({
+                    'contratista': nombre_contratista, 'tecnico': tecnico, 'ordenesCount': ordenes_count
+                })
+        return folios_by_location
+
+    def describir_filtro(self, contratistas, areas, tecnicos=None):
+        """ 'los contratistas "A", "B" en las áreas "TLAXCALA" de los técnicos "X"', para los mensajes de error. """
+        partes = []
+        if contratistas:
+            partes.append(self.format_nombres_contratistas(contratistas))
+        if areas:
+            lista = ', '.join(f'"{a}"' for a in areas)
+            partes.append(f'el área {lista}' if len(areas) == 1 else f'las áreas {lista}')
+        texto = ' en '.join(partes)
+        if tecnicos:
+            lista = ', '.join(f'"{t}"' for t in tecnicos)
+            txt_tecnicos = f'el técnico {lista}' if len(tecnicos) == 1 else f'los técnicos {lista}'
+            # 'de el' -> 'del'
+            texto = f'{texto} de {txt_tecnicos}'.replace(' de el ', ' del ') if texto else txt_tecnicos
+        return texto
+
+    def format_nombres_contratistas(self, nombres):
+        """ 'el contratista "A"' o 'los contratistas "A", "B"', para los mensajes de error. """
+        lista = ', '.join(f'"{n}"' for n in nombres)
+        return f'el contratista {lista}' if len(nombres) == 1 else f'los contratistas {lista}'
+
+    def get_filtro_contratista(self, nombres_contratistas, dict_contratistas):
+        """
+        Obtiene los id_user de los contratistas (por nombre, en el catalogo de
         Contratistas 1.0) y los Numeros de Expediente de sus tecnicos activos
         en la forma de Expedientes de Tecnicos, para filtrar el query de
         Ordenes de Servicio (ver get_records_orden_de_servicio()).
         Args:
-            nombre_contratista (str): Nombre del contratista
+            nombres_contratistas (list[str]): Nombres de los contratistas
             dict_contratistas (dict): Resultado de get_all_contratistas_catalog()
         Return:
-            tuple[list[int], list[int]]: (ids de usuario, expedientes). ids vacio = no existe en el catalogo
+            tuple[list[int], list[int], list[str]]: (ids de usuario, expedientes,
+            nombres que no existen en el catalogo).
         """
-        ids = [id_user for id_user, data in dict_contratistas.items() if data.get('nombre') == nombre_contratista]
+        nombres_catalogo = {data.get('nombre') for data in dict_contratistas.values()}
+        no_encontrados = [n for n in nombres_contratistas if n not in nombres_catalogo]
+
+        ids = [id_user for id_user, data in dict_contratistas.items() if data.get('nombre') in nombres_contratistas]
         if not ids:
-            return [], []
+            return [], [], no_encontrados
 
         records_expedientes = self.cr_admin.find({
             'form_id': self.FORM_ID_EXP_TECNICOS,
@@ -558,8 +924,8 @@ class Stock(Stock):
             if expediente not in (None, '') and expediente not in expedientes:
                 expedientes.append(expediente)
 
-        print(f'... contratista {nombre_contratista}: ids = {ids} expedientes = {len(expedientes)}')
-        return ids, expedientes
+        print(f'... contratistas {nombres_contratistas}: ids = {ids} expedientes = {len(expedientes)}')
+        return ids, expedientes, no_encontrados
     
     def get_row_for_xls(self, folio_os, data_os, name_conexion, tipo_de_tarea, version=1):
         if version == 1:
@@ -904,13 +1270,25 @@ class Stock(Stock):
         if self.front_request:
             desde = self.data.get('desde')
             hasta = self.data.get('hasta')
-            tecnologia = self.data.get('tecnologia')
+            # Opcional: "fibra", "cobre", "all" o vacio (= all)
+            tecnologia, error_tecnologia = self.get_tecnologia_filtro()
+            if error_tecnologia:
+                return self.set_status('error', error_tecnologia)
             wh_origen = self.set_source_warehouse_name( self.data.get('almacen_origen') )
             type_report = self.data.get('tipo_reporte')
-            # Opcional: calcular solo para un contratista (por nombre)
-            contratista_filtro = self.data.get('contratista')
+            # Opcional: calcular solo para algunos contratistas (por nombre) y/o
+            # algunos de sus tecnicos (ver get_filtro_recipients())
+            filtro = self.get_filtro_recipients()
+            if filtro['error']:
+                return self.set_status('error', filtro['error'])
+            # Opcional: calcular solo las OS de algunas areas
+            areas_filtro = self.get_areas_filtro()
         else:
-            contratista_filtro = None
+            filtro = {
+                'grupos': [{'contratistas': [], 'tecnicos': []}],
+                'contratistas': [], 'tecnicos': [], 'tecnicos_por_contratista': None, 'error': None,
+            }
+            areas_filtro = []
             self.current_record['answers'].pop('6a032714b2194f0f517accc2', None)
             self.current_record['answers'].pop('6a83a116e0a44de46b0e9f08', None)
             self.set_status('procesando')
@@ -949,27 +1327,51 @@ class Stock(Stock):
                     val_wh_origen, val_wh_destino = val_wh_destino, val_wh_origen
                 return self.set_status('error', f'No hay COPES configurados en el catálogo para la pareja de almacenes "{val_wh_origen} → {val_wh_destino}"')
 
+        contratistas_filtro = filtro['contratistas']
+        tecnicos_filtro = filtro['tecnicos']
+
+        # Las areas del Front son Areas Almacen del catalogo de COPES; en la OS
+        # se filtra por el campo AREA de esos COPES
+        areas_os, areas_sin_copes = self.get_areas_os_by_areas_almacen(areas_filtro)
+        if areas_sin_copes:
+            lista = ', '.join(f'"{a}"' for a in areas_sin_copes)
+            txt_area = 'el Área Almacén' if len(areas_sin_copes) == 1 else 'las Áreas Almacén'
+            return self.set_status('error', f'No hay COPES en el catálogo con {txt_area} {lista}')
+
         dict_contratistas = self.get_all_contratistas_catalog()
 
-        conexiones_contratista, expedientes_contratista = None, None
-        if contratista_filtro:
-            conexiones_contratista, expedientes_contratista = self.get_filtro_contratista(contratista_filtro, dict_contratistas)
-            if not conexiones_contratista:
-                return self.set_status('error', f'El contratista "{contratista_filtro}" no existe en el catálogo de Contratistas')
+        # Una consulta de OS por grupo (ver build_filtro_por_recipients()): los
+        # contratistas filtrados por tecnico y los completos. Los grupos no
+        # comparten contratistas, asi que una OS no puede salir en dos consultas.
+        params_grupos = []
+        for grupo in filtro['grupos']:
+            conexiones_contratista, expedientes_contratista = None, None
+            if grupo['contratistas']:
+                conexiones_contratista, expedientes_contratista, no_encontrados = self.get_filtro_contratista(grupo['contratistas'], dict_contratistas)
+                if no_encontrados:
+                    verbo = 'no existe' if len(no_encontrados) == 1 else 'no existen'
+                    msg = f'{self.format_nombres_contratistas(no_encontrados)} {verbo} en el catálogo de Contratistas'
+                    return self.set_status('error', msg[0].upper() + msg[1:])
+            params_grupos.append((conexiones_contratista, expedientes_contratista, grupo['tecnicos']))
 
-        records_orden_servicio = self.get_records_orden_de_servicio(
-            desde, hasta, tecnologia, conexiones=conexiones_contratista, copes=copes, expedientes=expedientes_contratista
+        records_orden_servicio = itertools.chain.from_iterable(
+            self.get_records_orden_de_servicio(
+                desde, hasta, tecnologia, conexiones=conexiones, copes=copes, expedientes=expedientes,
+                areas=areas_os, tecnicos=tecnicos
+            )
+            for conexiones, expedientes, tecnicos in params_grupos
         )
         # print('records_orden_servicio =',list(records_orden_servicio))
         # stop
 
         group_conexiones, dict_email_id_conexion, dict_folios_reclamados = self.get_conexiones_orden_servicio(records_orden_servicio)
 
-        msg_sin_os_contratista = f'No se encontraron órdenes de servicio para el contratista "{contratista_filtro}" en el periodo indicado'
+        hay_filtro = bool(contratistas_filtro or areas_filtro or tecnicos_filtro)
+        msg_sin_os_filtro = f'No se encontraron órdenes de servicio para {self.describir_filtro(contratistas_filtro, areas_filtro, tecnicos_filtro)} en el periodo indicado'
 
         if not group_conexiones:
-            if contratista_filtro:
-                return self.set_status('error', msg_sin_os_contratista)
+            if hay_filtro:
+                return self.set_status('error', msg_sin_os_filtro)
             return self.set_status('error', 'No se encontraron registros de orden de servicio con el periodo indicado')
 
         total_rows_materiales, total_no_aplican = [], []
@@ -981,28 +1383,50 @@ class Stock(Stock):
             data_contratista = dict_contratistas.get(id_conexion, {})
 
             # Red de seguridad: el query ya viene filtrado, pero el vale solo debe
-            # llevar al contratista solicitado (misma llave que build_vale_por_contratista)
-            if contratista_filtro and data_contratista.get('nombre') != contratista_filtro:
+            # llevar a los contratistas solicitados (misma llave que build_vale_por_contratista)
+            if contratistas_filtro and data_contratista.get('nombre') not in contratistas_filtro:
                 continue
 
+            # Tecnicos propios: una Salida por tecnico (su Location), no una por conexion
+            nombre_contratista = data_contratista.get('nombre', '')
+            salida_por_tecnico = (
+                type_report == 'vale_por_contratista'
+                and self.classify_recipient_type(nombre_contratista) == 'tecnico_propio'
+            )
+
             for area_to, data_tecnologia in data_area.items():
+                # Red de seguridad: solo las areas solicitadas (el query ya viene filtrado)
+                if areas_os and self.normalizar_area(area_to) not in areas_os:
+                    continue
                 for tecnologia_to, data_location in data_tecnologia.items():
                     for location_to, folios_os in data_location.items():
-                        rows_materiales, folios_considerados_fibra, folios_considerados_cobre, no_aplican_fibra, no_aplican_cobre, msgs_no_aplica = self.calcular_material_estimado(
-                            folios_os, dict_productos, tipos_tarea_para_material, kits_products, data_contratista.get('nombre', ''), type_report
-                        )
-                        total_rows_materiales.extend(rows_materiales)
-                        
-                        total_folios_considerados_fibra.extend(folios_considerados_fibra)
-                        total_folios_considerados_cobre.extend(folios_considerados_cobre)
+                        if salida_por_tecnico:
+                            lotes = self.split_folios_by_tecnico(
+                                folios_os, nombre_contratista, self.get_tecnicos_de_contratista(filtro, nombre_contratista)
+                            )
+                        else:
+                            # location None = la Salida va a "Almacen Fibra" (default de salida_de_materiales.py)
+                            lotes = {None: folios_os}
 
-                        total_folios_no_considerados_fibra.extend(no_aplican_fibra)
-                        total_folios_no_considerados_cobre.extend(no_aplican_cobre)
+                        for location_salida, folios_lote in lotes.items():
+                            rows_materiales, folios_considerados_fibra, folios_considerados_cobre, no_aplican_fibra, no_aplican_cobre, msgs_no_aplica = self.calcular_material_estimado(
+                                folios_lote, dict_productos, tipos_tarea_para_material, kits_products, nombre_contratista, type_report
+                            )
+                            if salida_por_tecnico:
+                                for row in rows_materiales:
+                                    row['location'] = location_salida
+                            total_rows_materiales.extend(rows_materiales)
 
-                        total_no_aplican.extend(msgs_no_aplica)
+                            total_folios_considerados_fibra.extend(folios_considerados_fibra)
+                            total_folios_considerados_cobre.extend(folios_considerados_cobre)
 
-        if contratista_filtro and not total_rows_materiales:
-            return self.set_status('error', msg_sin_os_contratista)
+                            total_folios_no_considerados_fibra.extend(no_aplican_fibra)
+                            total_folios_no_considerados_cobre.extend(no_aplican_cobre)
+
+                            total_no_aplican.extend(msgs_no_aplica)
+
+        if hay_filtro and not total_rows_materiales:
+            return self.set_status('error', msg_sin_os_filtro)
 
         if not self.front_request:
             self.make_xls(self.header_material, total_rows_materiales, self.field_id_file_estimacion)
@@ -1090,7 +1514,9 @@ class Stock(Stock):
         """
         Consolida lo que regresa calcular_material_estimado() para
         type_report == 'vale_por_contratista' (un row por batch de area/
-        tecnologia/location) en un "vale" por nombre_contratista: suma
+        tecnologia/location) en un "vale" por nombre_contratista y location
+        (los tecnicos propios llevan un vale por tecnico, ver
+        split_folios_by_tecnico(); el resto, location None): suma
         suggestedQuantity de un mismo sku entre batches y el total de
         ordenes de servicio del contratista (recipientProduction).
 
@@ -1106,7 +1532,7 @@ class Stock(Stock):
         vales_by_contratista = {}
         for row in rows_materiales:
             nombre_contratista = row['nombre_contratista']
-            vale = vales_by_contratista.setdefault(nombre_contratista, {
+            vale = vales_by_contratista.setdefault((nombre_contratista, row.get('location')), {
                 'items_by_sku': {}, 'ordenesCount': 0, 'instalacionesCount': 0, 'copes': [], 'areas': [], 'tecnologias': []
             })
             vale['ordenesCount'] += row['ordenesCount']
@@ -1120,21 +1546,29 @@ class Stock(Stock):
         fecha_evento = datetime.now().strftime('%Y-%m-%dT%H:%M:%S.000Z')
 
         vales = []
-        for nombre_contratista, vale in vales_by_contratista.items():
+        for (nombre_contratista, location), vale in vales_by_contratista.items():
             items_vale = list(vale['items_by_sku'].values())
+            if not items_vale:
+                # Ninguna de sus OS aplico material: no se genera una Salida vacia
+                continue
             for item in items_vale:
                 item['recipientProduction'] = vale['ordenesCount']
 
             supervisor = self.get_supervisor_from_copes(vale['copes'], data_copes)
             recipient_type = self.classify_recipient_type(nombre_contratista, supervisor)
 
+            recipient = {
+                "type": recipient_type,
+                "name": supervisor if recipient_type == 'supervisor' else '',
+                "finalContratista": nombre_contratista,
+            }
+            if location:
+                # Tecnico propio: la Salida va a la Location del tecnico
+                recipient["finalLocation"] = location
+
             vales.append({
                 "originWarehouse": wh_origen,
-                "recipient": {
-                    "type": recipient_type,
-                    "name": supervisor if recipient_type == 'supervisor' else '',
-                    "finalContratista": nombre_contratista,
-                },
+                "recipient": recipient,
                 "items": items_vale,
                 "calculation": {
                     "periodo": periodo,

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import sys, time, simplejson
+import sys, re, time, simplejson
 from datetime import datetime
 from salida_de_materiales import Stock
 from consultar_material_estimado import Stock as MaterialEstimadoStock
@@ -41,12 +41,34 @@ class Stock(Stock):
         """
         return f"SAL-{datetime.now().strftime('%Y-%m-%d')}-{time.time_ns()}"
 
-    def existe_salida_pendiente(self, nombre_contratista, periodo):
+    def get_tecnologias_vale(self, vale):
+        """
+        Tecnologias del vale por generar, en MAYUSCULAS como se guardan en la
+        Salida (calculation.tecnologias = "FIBRA, COBRE", ver
+        build_vale_por_contratista()). Si no vienen, las del filtro `tecnologia`.
+        """
+        tecnologias = (vale.get('calculation') or {}).get('tecnologias') or ''
+        if isinstance(tecnologias, str):
+            tecnologias = tecnologias.split(',')
+        tecnologias = {t.strip().upper() for t in tecnologias if isinstance(t, str) and t.strip()}
+        if not tecnologias:
+            filtro, _ = self.material_estimado.get_tecnologia_filtro()
+            tecnologias = {t.upper() for t in filtro}
+        return sorted(tecnologias)
+
+    def existe_salida_pendiente(self, nombre_contratista, periodo, location=None, tecnologias=None):
         """
         Busca una Salida de Material (FORM_ID_SALIDAS) no entregada del mismo
         contratista y periodo, para no duplicarla al generar una salida
         individual. El contratista se guarda en dos catalogos
         (ver build_answers_recipient() / _unbuild_recipient()), por eso el $or.
+        Con `location` (salida por tecnico) solo cuenta la Salida de esa Location,
+        para que la de un tecnico no bloquee la de los demas del mismo contratista.
+        Con `tecnologias` (["FIBRA", "COBRE"]) solo cuenta la Salida que comparta
+        alguna, para que la de fibra no bloquee la de cobre. La Salida guarda la
+        tecnologia como texto ("FIBRA, COBRE", en cualquier orden), por eso se
+        compara por palabra; las Salidas sin tecnologia (anteriores a este
+        campo) cuentan siempre, porque no se sabe de cual son.
 
         Returns:
             str | None: folio de la salida encontrada.
@@ -54,14 +76,28 @@ class Stock(Stock):
         if not nombre_contratista or not periodo:
             return None
 
-        salida = next(iter(self.get_records(form_id=self.FORM_ID_SALIDAS, query_answers={
+        query_answers = {
             f"answers.{self.f['field_status_transferencia']}": {"$ne": "entregado"},
             f"answers.{self.f['field_vale_periodo']}": periodo,
             '$or': [
                 {f"answers.{self.f['obj_catalog_contratistas']}.{self.f['field_nombre_contratista']}": nombre_contratista},
                 {f"answers.{self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID}.{self.stk.WH.f['warehouse_dest']}": nombre_contratista},
             ],
-        }, select_columns=['folio']).limit(1)), None)
+        }
+        if location:
+            query_answers[f"answers.{self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID}.{self.stk.WH.f['warehouse_location_dest']}"] = location
+        if tecnologias:
+            field_tecnologia = f"answers.{self.f['field_vale_tecnologia']}"
+            regex_tecnologias = [re.compile(rf'\b{re.escape(t)}\b', re.IGNORECASE) for t in tecnologias]
+            # Va en $and porque query_answers ya tiene un $or (contratista)
+            query_answers['$and'] = [{'$or': [
+                {field_tecnologia: {'$in': regex_tecnologias}},
+                {field_tecnologia: {'$in': [None, '', []]}},  # no existe, null o vacio
+            ]}]
+
+        salida = next(iter(self.get_records(
+            form_id=self.FORM_ID_SALIDAS, query_answers=query_answers, select_columns=['folio']
+        ).limit(1)), None)
 
         return salida.get('folio') if salida else None
 
@@ -96,9 +132,31 @@ class Stock(Stock):
         status_code == 201; el resto se descarta tanto de `individual` como
         de `grouped_by_sku` (ver build_individual_and_grouped_response()).
 
+        Con `recipients` ([{finalContratista, finalLocation}], ver
+        get_filtro_recipients() en consultar_material_estimado.py) solo se generan
+        las salidas de esos contratistas y, de los de tecnicos propios con
+        finalLocation, solo las de esos tecnicos; sin finalLocation (o con
+        "Almacen Fibra") se toman todas las OS del contratista. Por compatibilidad
+        siguen aceptandose las listas sueltas `finalContratista` / `contratistas`
+        / `contratista` y `finalLocation` / `tecnicos` (los tecnicos aplican a
+        todos los contratistas). Con `areas` (lista, como se muestran: "SAN LUIS
+        POTOSI") solo se toman en cuenta las Ordenes de Servicio de esas areas,
+        y con `tecnologia` ("fibra", "cobre", "all" o vacio = all) solo las
+        formas de Orden de Servicio de esa tecnologia.
+        Si vienen varios se combinan:
+            - los que ya tienen una Salida pendiente en el periodo se omiten
+              y se reportan en `omitidas`; si son todos, se responde 409.
+            - los que fallan al crearse se reportan en `errores`; si no se
+              creo ninguna, se responde el error.
+
+        Los tecnicos propios (classify_recipient_type() == 'tecnico_propio')
+        llevan una Salida por tecnico, con su Location (recipient.finalLocation);
+        las OS cuyo tecnico no es Location del contratista en el catalogo no
+        generan Salida y se reportan en `tecnicosSinLocation`.
+
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}, formato que
-            espera el Front.
+            espera el Front, mas `omitidas` / `errores` / `tecnicosSinLocation` si hubo.
         """
         if not self.user_authorized:
             return {
@@ -106,30 +164,63 @@ class Stock(Stock):
                 'msg': 'Usuario no autorizado para generar Salidas de Materiales por contratista'
             }
 
-        # Opcional: generar la salida de un solo contratista (por nombre). El
-        # filtro se aplica dentro de consultar_material_estimado().
-        contratista = self.material_estimado.data.get('contratista')
+        # Opcional: generar solo las salidas de algunos contratistas (por nombre),
+        # areas y/o tecnicos. Los filtros se aplican dentro de consultar_material_estimado().
+        filtro = self.material_estimado.get_filtro_recipients()
+        if filtro['error']:
+            return {'status_code': 400, 'msg': filtro['error']}
+        _, error_tecnologia = self.material_estimado.get_tecnologia_filtro()
+        if error_tecnologia:
+            return {'status_code': 400, 'msg': error_tecnologia}
+        contratistas = filtro['contratistas']
+        areas = self.material_estimado.get_areas_filtro()
+        tecnicos = filtro['tecnicos']
+        hay_filtro = bool(contratistas or areas or tecnicos)
+        txt_filtro = self.material_estimado.describir_filtro(contratistas, areas, tecnicos)
 
         vales = self.material_estimado.consultar_material_estimado()
+        # OS de tecnicos propios que no generan Salida (su tecnico no es Location en el catalogo)
+        sin_location = self.material_estimado.tecnicos_sin_location
         if not isinstance(vales, list):
-            if contratista:
+            if hay_filtro:
                 # set_status() regresa {'error': msg} cuando la peticion viene del Front
                 msg_error = vales.get('error') if isinstance(vales, dict) else vales
-                return {'status_code': 400, 'msg': msg_error}
+                return self.add_sin_location({'status_code': 400, 'msg': msg_error}, sin_location)
             self.LKFException(f"No se pudo calcular el material estimado por contratista: {vales}")
 
-        if contratista:
+        omitidas, errores = [], []
+        if hay_filtro:
             if not vales:
-                return {'status_code': 400, 'msg': f'No se encontraron órdenes de servicio para el contratista "{contratista}" en el periodo indicado'}
-            vale = vales[0]
-            folio_pendiente = self.existe_salida_pendiente(
-                (vale.get('recipient') or {}).get('finalContratista'), (vale.get('calculation') or {}).get('periodo')
-            )
-            if folio_pendiente:
-                return {
+                return self.add_sin_location(
+                    {'status_code': 400, 'msg': f'No se encontraron órdenes de servicio para {txt_filtro} en el periodo indicado'},
+                    sin_location
+                )
+
+            vales_por_generar = []
+            for vale in vales:
+                recipient = vale.get('recipient') or {}
+                nombre_contratista = recipient.get('finalContratista')
+                location = recipient.get('finalLocation')
+                folio_pendiente = self.existe_salida_pendiente(
+                    nombre_contratista, (vale.get('calculation') or {}).get('periodo'), location,
+                    self.get_tecnologias_vale(vale)
+                )
+                if folio_pendiente:
+                    omitidas.append(self.build_recipient_ref(nombre_contratista, location, folio=folio_pendiente))
+                else:
+                    vales_por_generar.append(vale)
+
+            if not vales_por_generar:
+                pendientes = ', '.join(
+                    f'{o["folio"]} ("{o["finalContratista"]}"' + (f' / "{o["finalLocation"]}"' if o['finalLocation'] else '') + ')'
+                    for o in omitidas
+                )
+                return self.add_sin_location({
                     'status_code': 409,
-                    'msg': f'Ya existe la Salida {folio_pendiente} pendiente para el contratista "{contratista}" y el periodo indicado'
-                }
+                    'msg': f'Ya existen Salidas pendientes para el periodo indicado: {pendientes}',
+                    'omitidas': omitidas,
+                }, sin_location)
+            vales = vales_por_generar
 
         # TODO: por ahora solo crea 10 vales de prueba, para no saturar la BD de Salidas de Materiales
         # quito el limite pero lo dejo comentado para pruebas locales, ya que el script puede ser llamado desde el Front y generar muchos vales de golpe.
@@ -147,14 +238,14 @@ class Stock(Stock):
                 print(f"[ERROR] No se pudo crear la Salida de {(vale.get('recipient') or {}).get('finalContratista')}")
                 print('[ERROR] resp_salida =', simplejson.dumps(resp_salida, indent=4, default=str))
                 print('[ERROR] answers_salida =', simplejson.dumps(answers_salida, indent=4, default=str))
-                if contratista:
-                    # Salida individual: se avisa al Front en lugar de regresar listas vacias
-                    status_code = resp_salida.get('status_code') or 500
-                    return {
-                        'status_code': status_code if status_code >= 400 else 500,
-                        'msg': f'No se pudo crear la Salida de Materiales para el contratista "{contratista}"',
-                        'detail': resp_salida.get('json') or resp_salida,
-                    }
+                if hay_filtro:
+                    # Salidas filtradas: se le avisa al Front cuales fallaron
+                    recipient = vale.get('recipient') or {}
+                    errores.append(self.build_recipient_ref(
+                        recipient.get('finalContratista'), recipient.get('finalLocation'),
+                        status_code=resp_salida.get('status_code'),
+                        detail=resp_salida.get('json') or resp_salida,
+                    ))
                 continue
 
             # La firma externa ahora se crea en actualizar_salida_de_materiales.py con la bandera requestExternalSignature
@@ -177,7 +268,44 @@ class Stock(Stock):
 
         # self.post_firmas_externas(firmas_externas)
 
-        return self.build_individual_and_grouped_response(registros_creados)
+        if errores and not registros_creados:
+            # Ninguna se pudo crear: se avisa al Front en lugar de regresar listas vacias
+            status_code = errores[0].get('status_code') or 500
+            return self.add_sin_location({
+                'status_code': status_code if status_code >= 400 else 500,
+                'msg': f'No se pudo crear la Salida de Materiales para {txt_filtro}',
+                'errores': errores,
+                'omitidas': omitidas,
+            }, sin_location)
+
+        response = self.build_individual_and_grouped_response(registros_creados)
+        if omitidas:
+            response['omitidas'] = omitidas
+        if errores:
+            response['errores'] = errores
+        return self.add_sin_location(response, sin_location)
+
+    def build_recipient_ref(self, final_contratista, final_location, **extra):
+        """
+        Elemento de `omitidas` / `errores` con los mismos nombres que
+        recipient (finalContratista / finalLocation).
+
+        TODO: `contratista` / `location` se mandan duplicadas solo por
+        compatibilidad con el Front anterior; quitarlas cuando ya use las nuevas.
+        """
+        return {
+            'finalContratista': final_contratista,
+            'finalLocation': final_location,
+            'contratista': final_contratista,
+            'location': final_location,
+            **extra,
+        }
+
+    def add_sin_location(self, response, sin_location):
+        """ Agrega `tecnicosSinLocation` a la respuesta, si hubo (ver split_folios_by_tecnico()). """
+        if sin_location:
+            response['tecnicosSinLocation'] = sin_location
+        return response
 
 if __name__ == '__main__':
     stock_obj = Stock(settings, sys_argv=sys.argv)

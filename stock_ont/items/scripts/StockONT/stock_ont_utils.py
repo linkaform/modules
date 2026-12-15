@@ -236,6 +236,7 @@ class Stock(Stock):
 
             ### Campos para la forma Areas vales automaticos ###
             'field_vale_auto_area': '6b188429847a6d5579998d2d',
+            'field_generacion_vales': '6b1b3d49b8a07a5c01ff9937',
         })
 
         # Esto lo debería jalar de accesos_utils
