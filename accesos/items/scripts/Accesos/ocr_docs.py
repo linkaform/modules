@@ -837,7 +837,14 @@ class Accesos(Accesos):
                 sn = (serial.get('sn') or '').strip().upper()
                 if sn and sn in vistos:
                     original = vistos[sn]
-                    dup = duplicados.setdefault(sn, {'sn': sn, 'imagenes': [original['imagen'][0]]})
+                    
+                    # si el duplicado se encontro en la misma imagen se deja avanzar sin problema
+                    nombre_imagen_original = original['imagen'][0]
+                    if nombre_imagen == nombre_imagen_original:
+                        print(f'duplicado {sn} es en la misma imagen {nombre_imagen}')
+                        continue
+
+                    dup = duplicados.setdefault(sn, {'sn': sn, 'imagenes': [nombre_imagen_original]})
                     dup['imagenes'].append(nombre_imagen)
                     if nombre_imagen not in original['imagen']:
                         original['imagen'].append(nombre_imagen)
@@ -1753,7 +1760,8 @@ class Accesos(Accesos):
         """
         Corrige el SN y la MAC de cada unidad usando los códigos de barras.
         1. Se reemplaza un valor si existe exactamente un código de barras que
-           coincide con él salvo por confusiones B/8, D/0, O/0.
+           coincide con él salvo por confusiones B/8, D/0, O/0 y que no es ya el
+           SN/MAC de otra unidad.
         2. Lo que siga sin coincidir se compara contra los códigos de barras que
            no le corresponden a ninguna otra unidad: si exactamente uno difiere en
            un solo carácter (ej. 'B' leída en lugar de 'C', o un carácter de más o
@@ -1768,6 +1776,15 @@ class Accesos(Accesos):
             coinciden con ningún código de barras leído.
         """
         avisos, pendientes = [], []
+        # SN/MAC que ya tiene alguna unidad. Un código de barras que es el valor de
+        # otra unidad no es candidato en ningún paso: con las confusiones B/8, D/0
+        # ('...9B9DBA' y '...9B90BA' dan la misma clave) se le pondría a una unidad
+        # el SN de otra, y su código, ya "libre", acabaría en una tercera por
+        # eliminación. Se actualiza con cada corrección.
+        usados = {
+            re.sub(r'[\s:\-]', '', serial.get(campo) or '').upper()
+            for serial in datos.get('serials') or [] for campo in ('sn', 'mac')
+        }
         for serial in datos.get('serials') or []:
             # Se recalcula en cada llamada: la lectura intensiva puede verificar
             # un SN que la pasada normal había dejado sin verificar.
@@ -1779,11 +1796,12 @@ class Accesos(Accesos):
                     continue
                 clave = valor.translate(self._OCR_CONFUSIONES)
                 candidatos = [
-                    b for b in barcodes
+                    b for b in barcodes - usados
                     if len(b) == len(valor) and b.translate(self._OCR_CONFUSIONES) == clave
                 ]
                 if len(candidatos) == 1:
                     serial[campo] = candidatos[0]
+                    usados.add(candidatos[0])
                     avisos.append(f"{campo} corregido por código de barras: {valor} -> {candidatos[0]}")
                 else:
                     pendientes.append((serial, campo, valor))
@@ -1791,10 +1809,6 @@ class Accesos(Accesos):
         # Códigos de barras que no son el valor de ninguna unidad: solo con esos se
         # intenta la corrección por un carácter, para no asignarle a una unidad el
         # SN/MAC de otra que difiera en un carácter.
-        usados = {
-            re.sub(r'[\s:\-]', '', serial.get(campo) or '').upper()
-            for serial in datos.get('serials') or [] for campo in ('sn', 'mac')
-        }
         libres = barcodes - usados
         propuestas = []
         for serial, campo, valor in pendientes:
