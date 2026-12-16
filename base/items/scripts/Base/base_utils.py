@@ -25,6 +25,10 @@ class Base(Base):
         })
 
         sdk = lambda name: self.lkm.script_id(name, 'id')
+        form = lambda name: self.lkm.form_id(name, 'id')
+        # Reportes (item_type report_script). .get(): una cuenta sin reportes no trae
+        # ese tipo en module_data y lkm.item_id() truena con KeyError.
+        report = lambda name: (self.lkm.module_data.get('report_script', {}).get(name) or {}).get('id')
         self.module_permits = {
             'always':{
                 'forms':[],
@@ -53,7 +57,9 @@ class Base(Base):
             'activos':{
                 'forms':[self.Accesos.CONCESSIONED_ARTICULOS, self.Accesos.BITACORA_OBJETOS_PERDIDOS, self.Accesos.PAQUETERIA],
                 'catalogs':[],
-                'scripts':[self.Accesos.SCRIPT_PAQUETERIA, self.GET_STATS, self.GAFETES_LOCKERS, self.FALLAS, self.ARTICULOS_PERDIDOS, self.ARTICULOS_CONSECIONADOS]
+                # reporte_concesionados_sdk no tiene gemelo en addons: va explícito.
+                'scripts':[self.Accesos.SCRIPT_PAQUETERIA, self.GET_STATS, self.GAFETES_LOCKERS, self.FALLAS, self.ARTICULOS_PERDIDOS, self.ARTICULOS_CONSECIONADOS,
+                           sdk('reporte_concesionados_sdk')]
             },
             'notas':{
                 'forms':[self.Accesos.ACCESOS_NOTAS],
@@ -71,9 +77,13 @@ class Base(Base):
                 'scripts':[self.SCRIPT_TURNOS, self.SCRIPT_NOTAS]
             },
             # Menus web que solo llaman scripts _sdk (Sanic), sin gemelo en addons.
+            # En ubicaciones, las formas/catálogo son los que el front escribe con el JWT
+            # del usuario: áreas, ubicaciones, config de seguridad, impresión de QR y
+            # alta de dirección (catálogo Contacto).
             'ubicaciones':{
-                'forms':[],
-                'catalogs':[],
+                'forms':[form('areas_de_las_ubicaciones'), form('ubicaciones'),
+                         form('configuracion_modulo_seguridad'), form('impresion_de_qr')],
+                'catalogs':[getattr(self, 'CONTACTO_CAT_ID', None)],
                 'scripts':[sdk('location_sdk'), sdk('update_area_sdk'), sdk('rondines_sdk'), sdk('fallas_sdk')]
             },
             'empleados':{
@@ -96,6 +106,12 @@ class Base(Base):
             'admin_menus': {'forms': [], 'catalogs': [], 'scripts': [sdk('menus_admin'), sdk('migrate_legacy_menus')]},
             'script_logs': {'forms': [], 'catalogs': [], 'scripts': [sdk('script_logs_sdk')]},
             'workflow_log': {'forms': [], 'catalogs': [], 'scripts': [sdk('workflow_logs_sdk')]},
+            # Reporte de asistencia (Caseta > Reportes). Se comparte como script.
+            'turno_reportes': {'forms': [], 'catalogs': [], 'scripts': [report('asistencia_report')]},
+            # Kiosko facial: reconocer y mover turnos / dar de alta y borrar rostros.
+            # Sanic además revisa la key en cada petición (face_checkin.requiere_key).
+            'kiosko_facial': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_kiosko_sdk')]},
+            'kiosko_facial_registro': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_registro_sdk')]},
         }
 
         # Cada script se comparte junto con su gemelo *_sdk (Sanic). getattr: la imagen
