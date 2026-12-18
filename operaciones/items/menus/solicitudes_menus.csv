@@ -1,5 +1,0 @@
-Menu Key,Menu,Menu Order,Menu Icon,Menu Columns,Seccion Key,Seccion,Seccion Order,Seccion Column,Seccion Href,Seccion Icon,Seccion Icon Color,Elemento,Key,Type,Item Order,Href Web,Route Mobile,Platforms,Item Icon,Seccion Description
-operaciones,Operaciones,,,,solicitudes,Solicitudes,2,,,,,+ Nueva Solicitud,nueva_solicitud,option,1,/dashboard/operaciones/solicitudes?action=nueva_solicitud,,web,,
-operaciones,Operaciones,,,,solicitudes,Solicitudes,2,,,,,Abiertas,solicitudes_abiertas,option,2,/dashboard/operaciones/solicitudes?status=abierto,,web,,
-operaciones,Operaciones,,,,solicitudes,Solicitudes,2,,,,,Cerradas,solicitudes_cerradas,option,3,/dashboard/operaciones/solicitudes?status=cerrado,,web,,
-operaciones,Operaciones,,,,solicitudes,Solicitudes,2,,,,,Todas,solicitudes,option,4,/dashboard/operaciones/solicitudes,,web,,
