@@ -26,6 +26,7 @@ class Base(Base):
 
         sdk = lambda name: self.lkm.script_id(name, 'id')
         form = lambda name: self.lkm.form_id(name, 'id')
+        catalog = lambda name: self.lkm.catalog_id(name, 'id')
         # Reportes (item_type report_script). .get(): una cuenta sin reportes no trae
         # ese tipo en module_data y lkm.item_id() truena con KeyError.
         report = lambda name: (self.lkm.module_data.get('report_script', {}).get(name) or {}).get('id')
@@ -112,6 +113,28 @@ class Base(Base):
             # Sanic además revisa la key en cada petición (face_checkin.requiere_key).
             'kiosko_facial': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_kiosko_sdk')]},
             'kiosko_facial_registro': {'forms': [], 'catalogs': [], 'scripts': [sdk('face_registro_sdk')]},
+            # Operaciones > Tareas (spec operaciones-002). Sin esto solo el dueño de la cuenta
+            # puede usar Tareas: el alta la escribe el front con el JWT del usuario (la forma) y
+            # la forma captura Responsable (Empleados), Lugar (Áreas de las Ubicaciones) y
+            # Especialidad. La forma Configuración de Tareas no va: la edita quien administra
+            # la cuenta y Sanic la lee de la base. tareas_sdk no tiene gemelo en addons.
+            'operaciones': {
+                'forms': [form('tareas')],
+                'catalogs': [catalog('empleados'), catalog('areas_de_las_ubicaciones'), catalog('especialidades')],
+                'scripts': [sdk('tareas_sdk')],
+            },
+            # Operaciones > Solicitudes (spec operaciones-013): las solicitudes de apoyo son tareas de
+            # otros tipos, así que la pantalla usa la misma forma y el mismo script que Tareas, con su
+            # propia key para que una oficina pida apoyo sin entrar a Tareas. Sanic ofrece y deja crear
+            # solo los tipos de solicitud a quien tiene esta key y no `operaciones`. Se comparte lo mínimo:
+            # la forma (el alta se escribe con el JWT de quien pide, para que el creador sea él) y los
+            # catálogos de los dos bloques que el backend le escribe al registro, Responsable (el que la
+            # cuenta pone por defecto) y Lugar (la Oficina). Especialidades no: una solicitud no la lleva.
+            'solicitudes': {
+                'forms': [form('tareas')],
+                'catalogs': [catalog('empleados'), catalog('areas_de_las_ubicaciones')],
+                'scripts': [sdk('tareas_sdk')],
+            },
         }
 
         # Cada script se comparte junto con su gemelo *_sdk (Sanic). getattr: la imagen
