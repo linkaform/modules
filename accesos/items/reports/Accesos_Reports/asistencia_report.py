@@ -252,7 +252,8 @@ class Accesos(Accesos):
         match = {
             "deleted_at": {"$exists": False},
             "form_id": self.REGISTRO_ASISTENCIA,
-            "created_by_id": {"$in": employees_ids},
+            # Propios o hechos por un kiosko facial a su nombre (owner_match)
+            **self.owner_match(employees_ids),
             f"answers.{self.f['start_shift']}": {
                 "$gte": date_from,
                 "$lte": f"{date_to} 23:59:59"
@@ -266,6 +267,8 @@ class Accesos(Accesos):
 
         query = [
             {"$match": match},
+            # created_by_* = el empleado, también en los registros del kiosko
+            {"$addFields": self.owner_fields()},
             {"$sort": {"created_at": -1}},
             {"$group": {
                 "_id": {
@@ -450,6 +453,8 @@ class Accesos(Accesos):
             match[f"answers.{conf}.{self.Location.f['location']}"] = {"$in": locations}
         query = [
             {"$match": match},
+            # created_by_* = el empleado, también en los registros del kiosko
+            {"$addFields": self.owner_fields()},
             {"$sort": {f"answers.{self.f['start_shift']}": 1}},
             {"$project": {
                 "_id": 0,
@@ -761,14 +766,17 @@ class Accesos(Accesos):
                         p_fin = (solicitud.get('hora_fin') or '')[:5]
                         if p_ini and p_fin and p_ini <= jornada['hora_entrada'][:5] < p_fin:
                             llegada_permitida = p_fin
-                    # Permisos por horas y home office no tapan un check-in de ese día
+                    # Permisos por horas, home office y asuetos no tapan un check-in de ese día
                     manda_checkin = solicitud and fecha in dias_info and (
-                        solicitud.get('parcial') or solicitud.get('tipo') in tipos_con_checkin
+                        asueto or solicitud.get('parcial') or solicitud.get('tipo') in tipos_con_checkin
                     )
 
-                    # El descanso gana; luego la solicitud autorizada; luego el check-in
+                    # El descanso gana; luego el asueto sin check-in (gana sobre vacaciones y demás
+                    # solicitudes); luego la solicitud autorizada; luego el check-in
                     if dias_libres and dia_es in dias_libres:
                         status = "dia_libre"
+                    elif asueto and fecha not in dias_info:
+                        status = "asueto"
                     elif solicitud and not manda_checkin:
                         tipo_dia_libre = solicitud.get('tipo')
                         status = tipo_dia_libre_status.get(tipo_dia_libre, tipo_dia_libre)
@@ -791,8 +799,6 @@ class Accesos(Accesos):
                                 status = "sin_salida"
                             elif status == "presente":
                                 status = "en_turno"
-                    elif asueto:
-                        status = "asueto"
                     elif fecha_dia < hoy:
                         status = "falta"
                     elif es_hoy:
@@ -853,7 +859,7 @@ class Accesos(Accesos):
             {"$match": {
                 "deleted_at": {"$exists": False},
                 "form_id": self.REGISTRO_ASISTENCIA,
-                "created_by_id": {"$in": user_ids},
+                **self.owner_match(user_ids),
                 f"answers.{self.CONF_AREA_EMPLEADOS_CAT_OBJ_ID}.{self.Location.f['location']}": location,
                 f"answers.{self.f['start_shift']}": {
                     "$gte": start_of_month.strftime("%Y-%m-%d %H:%M:%S"),
@@ -950,7 +956,7 @@ class Accesos(Accesos):
             {"$match": {
                 "deleted_at": {"$exists": False},
                 "form_id": self.REGISTRO_ASISTENCIA,
-                "created_by_id": user_id,
+                **self.owner_match(user_id),
                 f"answers.{self.f['start_shift']}": {"$gte": fecha, "$lte": f"{fecha} 23:59:59"},
             }},
             {"$sort": {"created_at": -1}},
@@ -1014,7 +1020,7 @@ class Accesos(Accesos):
 
         # Filtros de empleado del front: None = sin filtro, [] = ningún empleado coincide
         if user_ids is not None:
-            custom_match_query["created_by_id"] = {"$in": [int(i) for i in user_ids if str(i).isdigit()]}
+            custom_match_query.update(self.owner_match([int(i) for i in user_ids if str(i).isdigit()]))
 
         # Estatus de cada registro, misma regla que la galería del front:
         # sin salida → en_turno (inicio hoy) o sin_salida; con salida → retardo, falta o presente
@@ -1066,7 +1072,8 @@ class Accesos(Accesos):
 
         query = [
             {"$match": custom_match_query},
-            {"$addFields": {"_estatus": estatus_expr}},
+            # created_by_* = el empleado, también en los registros del kiosko
+            {"$addFields": {"_estatus": estatus_expr, **self.owner_fields()}},
             {"$facet": {
                 # Conteo por estatus de todo el periodo (sin el filtro de estatus) para las píldoras
                 "counts": [{"$group": {"_id": "$_estatus", "n": {"$sum": 1}}}],

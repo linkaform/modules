@@ -13,7 +13,7 @@ class Accesos(Accesos):
             {"$match": {
                 "deleted_at": {"$exists": False},
                 "form_id": self.REGISTRO_ASISTENCIA,
-                "created_by_id": {"$in": guardias_dentro},
+                **self.owner_match(guardias_dentro),
                 f"answers.{self.f['start_shift']}": {"$exists": True},
                 f"answers.{self.f['end_shift']}": {"$exists": False}
             }},

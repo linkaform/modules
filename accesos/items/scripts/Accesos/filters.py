@@ -97,11 +97,20 @@ class Accesos(Accesos):
             "field": f"answers.{self.incidence_fields['prioridad_incidencia']}"
         }
 
-    @get_mongo_distinct_list
     def get_incidencias_tipo(self):
+        # El incidente vive en el catálogo; el campo suelto solo lo traen registros viejos.
+        query = {"deleted_at": {"$exists": False}, "form_id": self.BITACORA_INCIDENCIAS}
+        f = self.incidence_fields
+        tipos = set()
+        for field in (f"answers.{f['incidencia_catalog']}.{f['incidencia']}", f"answers.{f['incidencia']}"):
+            tipos.update(str(i) for i in self.cr.distinct(field, query) if i not in (None, ''))
+        return sorted(tipos)
+
+    @get_mongo_distinct_list
+    def get_incidencias_categoria(self):
         return {
             "form_id": self.BITACORA_INCIDENCIAS,
-            "field": f"answers.{self.incidence_fields['incidencia']}"
+            "field": f"answers.{self.incidence_fields['incidencia_catalog']}.{self.incidence_fields['categoria']}"
         }
 
     @get_mongo_distinct_list
@@ -233,6 +242,13 @@ class Accesos(Accesos):
 
     def get_filters_in_and_out(self):
         profiles  = self.get_profiles()
+        # 2612-1869: la entrada de un empleado de contratista se guarda con
+        # perfil "Contratista"; no es un perfil de visita, pero sí se filtra.
+        # Solo en cuentas con contratistas: sin eso el find_one recorre toda la bitácora.
+        if "Contratista" not in profiles and self.lkm.form_id('contratos_de_servicio', 'id') and self.cr.find_one({
+                "deleted_at": {"$exists": False}, "form_id": self.BITACORA_ACCESOS,
+                f"answers.{self.PASE_ENTRADA_OBJ_ID}.{self.mf['nombre_perfil']}": "Contratista"}, {"_id": 1}):
+            profiles = list(profiles) + ["Contratista"]
         estatus   = self.get_in_and_out_status()
         employees = self.get_employees_names()
         return [
@@ -412,6 +428,7 @@ class Accesos(Accesos):
     def get_filters_incidencias(self):
         estatuses = self.get_incidencias_estatus()
         tipos     = self.get_incidencias_tipo()
+        categorias = sorted(self.get_incidencias_categoria())
         reportado_por = self.get_employees_names()
         areas = self.get_areas()
         # Orden de menor a mayor gravedad; valores fuera de la escala actual (registros viejos) van al final.
@@ -450,6 +467,13 @@ class Accesos(Accesos):
                 "label": "Incidente",
                 "type": "multiselect",
                 "options": [{"label": i, "value": i} for i in tipos]
+            },
+            {
+                "defaultDisplayOpen": True,
+                "key": "categoria",
+                "label": "Categoría",
+                "type": "multiselect",
+                "options": [{"label": i, "value": i} for i in categorias]
             },
             {
                 "defaultDisplayOpen": False,
