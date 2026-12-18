@@ -23,6 +23,7 @@ if __name__ == "__main__":
     platform = data.get("platform", '')
     dispatcher = {
         "get_menus": lambda: script_obj.get_user_menus(platform=platform),
+        "get_my_menu_keys": lambda: script_obj.get_my_menu_keys(),
         "set_permissions": lambda: script_obj.set_user_permissions(),
     }
 
