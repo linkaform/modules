@@ -65,10 +65,10 @@ if __name__ == "__main__":
     elif option == 'list_bitacora2':
         response = acceso_obj.get_list_bitacora(location,  area, prioridades=prioridades, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, dynamic_filters=dynamic_filters, limit=limit, offset=offset, facets=facets, desglose=data.get('desglose', ''))
     elif option == 'get_search_fields':
-        response = acceso_obj.get_search_fields_bitacora()
+        response = acceso_obj.get_search_fields_bitacora(desglose=data.get('desglose', ''))
     elif option == 'get_search_counts':
         locs = data.get("locations") or location
-        response = acceso_obj.get_search_counts_bitacora(locs, area, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, facets=facets, candidates=candidates)
+        response = acceso_obj.get_search_counts_bitacora(locs, area, dateFrom=dateFrom, dateTo=dateTo, filterDate=filterDate, facets=facets, candidates=candidates, desglose=data.get('desglose', ''))
     elif option == 'get_user_booths':
         response = acceso_obj.get_user_booths_availability(turn_areas=turn_areas)
     elif option == 'get_boot_guards' or option == 'guardias_de_apoyo':
