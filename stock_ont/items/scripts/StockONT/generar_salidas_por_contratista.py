@@ -154,9 +154,14 @@ class Stock(Stock):
         las OS cuyo tecnico no es Location del contratista en el catalogo no
         generan Salida y se reportan en `tecnicosSinLocation`.
 
+        Con filtro de contratistas, los pedidos que no generaron vale (sin OS en
+        el periodo o sin material aplicable) se reportan en `sinProduccion`,
+        ver get_sin_produccion().
+
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}, formato que
-            espera el Front, mas `omitidas` / `errores` / `tecnicosSinLocation` si hubo.
+            espera el Front, mas `omitidas` / `errores` / `tecnicosSinLocation` /
+            `sinProduccion` si hubo.
         """
         if not self.user_authorized:
             return {
@@ -188,12 +193,15 @@ class Stock(Stock):
                 return self.add_sin_location({'status_code': 400, 'msg': msg_error}, sin_location)
             self.LKFException(f"No se pudo calcular el material estimado por contratista: {vales}")
 
+        # Antes de quitar los que ya tienen Salida pendiente: esos si tienen produccion
+        sin_produccion = self.get_sin_produccion(filtro, vales, sin_location)
+
         omitidas, errores = [], []
         if hay_filtro:
             if not vales:
                 return self.add_sin_location(
                     {'status_code': 400, 'msg': f'No se encontraron órdenes de servicio para {txt_filtro} en el periodo indicado'},
-                    sin_location
+                    sin_location, sin_produccion
                 )
 
             vales_por_generar = []
@@ -219,7 +227,7 @@ class Stock(Stock):
                     'status_code': 409,
                     'msg': f'Ya existen Salidas pendientes para el periodo indicado: {pendientes}',
                     'omitidas': omitidas,
-                }, sin_location)
+                }, sin_location, sin_produccion)
             vales = vales_por_generar
 
         # TODO: por ahora solo crea 10 vales de prueba, para no saturar la BD de Salidas de Materiales
@@ -276,14 +284,14 @@ class Stock(Stock):
                 'msg': f'No se pudo crear la Salida de Materiales para {txt_filtro}',
                 'errores': errores,
                 'omitidas': omitidas,
-            }, sin_location)
+            }, sin_location, sin_produccion)
 
         response = self.build_individual_and_grouped_response(registros_creados)
         if omitidas:
             response['omitidas'] = omitidas
         if errores:
             response['errores'] = errores
-        return self.add_sin_location(response, sin_location)
+        return self.add_sin_location(response, sin_location, sin_produccion)
 
     def build_recipient_ref(self, final_contratista, final_location, **extra):
         """
@@ -301,10 +309,64 @@ class Stock(Stock):
             **extra,
         }
 
-    def add_sin_location(self, response, sin_location):
-        """ Agrega `tecnicosSinLocation` a la respuesta, si hubo (ver split_folios_by_tecnico()). """
+    def get_sin_produccion(self, filtro, vales, sin_location):
+        """
+        Contratistas (y tecnicos, en los de tecnicos propios filtrados por
+        finalLocation) pedidos en el filtro que no generaron vale: no tuvieron
+        OS en el periodo / areas / tecnologia, o a ninguna le aplico material
+        (ver build_vale_por_contratista() en consultar_material_estimado.py).
+
+        Solo aplica con filtro de contratistas: sin el no hay contra que
+        comparar. Los que no generaron vale porque su tecnico no es Location
+        del contratista no se repiten aqui: ya van en `tecnicosSinLocation`.
+
+        Args:
+            filtro (dict): resultado de get_filtro_recipients().
+            vales (list[dict]): vales calculados, antes de quitar los que ya
+                tienen Salida pendiente.
+            sin_location (list[dict]): tecnicos_sin_location de material_estimado.
+
+        Returns:
+            list[dict]: elementos de build_recipient_ref() (finalContratista /
+            finalLocation), vacia si no falto ninguno.
+        """
+        me = self.material_estimado
+        locations_con_vale = {}
+        for vale in vales or []:
+            recipient = vale.get('recipient') or {}
+            locations_con_vale.setdefault(recipient.get('finalContratista'), set()).add(
+                me.normalizar_tecnico(recipient.get('finalLocation')) if recipient.get('finalLocation') else None
+            )
+        tecnicos_sin_location = {}
+        for reporte in sin_location or []:
+            tecnicos_sin_location.setdefault(reporte['contratista'], set()).add(reporte['tecnico'])
+
+        sin_produccion = []
+        for nombre in filtro['contratistas']:
+            con_vale = locations_con_vale.get(nombre, set())
+            sin_loc = tecnicos_sin_location.get(nombre, set())
+            tecnicos = me.get_tecnicos_de_contratista(filtro, nombre)
+
+            if tecnicos and self.classify_recipient_type(nombre) == 'tecnico_propio':
+                # Filtrado por tecnico: se espera un vale por cada tecnico pedido
+                locations = me.get_locations_by_warehouse().get(nombre, {})
+                for tecnico in tecnicos:
+                    if tecnico not in con_vale and tecnico not in sin_loc:
+                        sin_produccion.append(self.build_recipient_ref(nombre, locations.get(tecnico, tecnico)))
+            elif not con_vale and not sin_loc:
+                sin_produccion.append(self.build_recipient_ref(nombre, None))
+
+        return sin_produccion
+
+    def add_sin_location(self, response, sin_location, sin_produccion=None):
+        """
+        Agrega `tecnicosSinLocation` (ver split_folios_by_tecnico()) y
+        `sinProduccion` (ver get_sin_produccion()) a la respuesta, si hubo.
+        """
         if sin_location:
             response['tecnicosSinLocation'] = sin_location
+        if sin_produccion:
+            response['sinProduccion'] = sin_produccion
         return response
 
 if __name__ == '__main__':
