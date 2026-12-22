@@ -237,12 +237,19 @@ class Stock(Stock):
         if not calculation_data:
             return {}
 
-        return {
+        answers = {
             self.f['field_vale_periodo']: calculation_data.get('periodo'),
             self.f['field_vale_area']: calculation_data.get('areas'),
             self.f['field_vale_tecnologia']: calculation_data.get('tecnologias'),
             self.f['field_vale_num_instalaciones']: calculation_data.get('instalacionesCount'),
         }
+        # Checkbox Area(s) y Generacion de vales (valores internos, ver
+        # generar_salidas_por_contratista.py); solo si vienen
+        if calculation_data.get('areasAlmacen'):
+            answers[self.f['field_vale_auto_area']] = calculation_data['areasAlmacen']
+        if calculation_data.get('generacionVales'):
+            answers[self.f['field_generacion_vales']] = calculation_data['generacionVales']
+        return answers
 
     def get_origin_warehouse(self, saved_answers=None):
         """

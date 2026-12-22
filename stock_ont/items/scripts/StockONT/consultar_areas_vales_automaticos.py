@@ -22,47 +22,24 @@ class Stock(Stock):
         super().__init__(settings, sys_argv=sys_argv, use_api=use_api)
 
     def get_areas_vales_automaticos(self):
-        obj_wh_dest = self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID
-        field_generacion = f"$answers.{self.f['field_generacion_vales']}"
-        field_area = f"$answers.{self.f['field_vale_auto_area']}"
-        field_wh = f"$answers.{obj_wh_dest}.{self.stk.WH.f['warehouse_dest']}"
-        field_location = f"$answers.{obj_wh_dest}.{self.stk.WH.f['warehouse_location_dest']}"
-
-        query = [
-            {'$match': {
-                'form_id': self.FORM_ID_AREAS_VALES_AUTOMATICOS,
-                'deleted_at': {'$exists': False},
-            }},
-            {'$group': {
-                '_id': {
-                    'generacion': field_generacion,
-                    'area': field_area,
-                    'warehouse': field_wh,
-                },
-                'locations': {'$addToSet': field_location},
-            }},
-            {'$sort': {'_id.generacion': 1, '_id.area': 1, '_id.warehouse': 1}},
-        ]
-
+        """
+        Agrupa los registros de get_registros_areas_vales_automaticos() (en
+        stock_ont_utils.py, que tambien usa generar_salidas_por_contratista.py)
+        por Generacion de vales / Area / Warehouse.
+        """
         result = {}
-        for row in self.cr.aggregate(query):
-            generacion = self.unlist(row['_id'].get('generacion'))
-            area = self.unlist(row['_id'].get('area'))
-            warehouse = self.unlist(row['_id'].get('warehouse'))
-            if not generacion or not area or not warehouse:
-                continue
-            # Los selects guardan el valor interno: "san_luis_potosi" -> "SAN LUIS POTOSI"
-            generacion = generacion.replace('_', ' ').upper()
-            area = area.replace('_', ' ').upper()
+        for registro in self.get_registros_areas_vales_automaticos():
+            # Checkbox / select guardan el valor interno: "san_luis_potosi" -> "SAN LUIS POTOSI"
+            generacion = registro['generacion'].replace('_', ' ').upper()
+            area = registro['area'].replace('_', ' ').upper()
 
             locations = (
                 result.setdefault(generacion, {})
                 .setdefault(area, {})
-                .setdefault(warehouse, [])
+                .setdefault(registro['warehouse'], [])
             )
-            for location in row.get('locations') or []:
-                location = self.unlist(location)
-                if location and location not in locations:
+            for location in registro['locations']:
+                if location not in locations:
                     locations.append(location)
             locations.sort()
 

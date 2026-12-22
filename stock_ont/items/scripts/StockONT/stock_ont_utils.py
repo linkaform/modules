@@ -422,6 +422,55 @@ class Stock(Stock):
         self.data.update(data_txt)
         print(f"--- txt_items: llaves agregadas = {list(data_txt.keys())}, items = {len(self.data.get('items') or [])}")
 
+    def get_registros_areas_vales_automaticos(self):
+        """
+        Registros de la forma Areas vales automaticos
+        (FORM_ID_AREAS_VALES_AUTOMATICOS), uno por Generacion de vales / Area /
+        Warehouse, con sus Locations. Generacion y Area son checkbox (o
+        selects en registros anteriores): con $unwind cada valor de la lista
+        sale en su propio renglon; un string suelto sale tal cual.
+
+        Returns:
+            list[dict]: [{generacion, area, warehouse, locations}], con
+            generacion y area en valor interno ("san_luis_potosi").
+        """
+        obj_wh_dest = self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID
+        field_generacion = f"$answers.{self.f['field_generacion_vales']}"
+        field_area = f"$answers.{self.f['field_vale_auto_area']}"
+
+        query = [
+            {'$match': {
+                'form_id': self.FORM_ID_AREAS_VALES_AUTOMATICOS,
+                'deleted_at': {'$exists': False},
+            }},
+            {'$unwind': field_generacion},
+            {'$unwind': field_area},
+            {'$group': {
+                '_id': {
+                    'generacion': field_generacion,
+                    'area': field_area,
+                    'warehouse': f"$answers.{obj_wh_dest}.{self.stk.WH.f['warehouse_dest']}",
+                },
+                'locations': {'$addToSet': f"$answers.{obj_wh_dest}.{self.stk.WH.f['warehouse_location_dest']}"},
+            }},
+            {'$sort': {'_id.generacion': 1, '_id.area': 1, '_id.warehouse': 1}},
+        ]
+
+        registros = []
+        for row in self.cr.aggregate(query):
+            generacion = self.unlist(row['_id'].get('generacion'))
+            area = self.unlist(row['_id'].get('area'))
+            warehouse = self.unlist(row['_id'].get('warehouse'))
+            if not generacion or not area or not warehouse:
+                continue
+            registros.append({
+                'generacion': generacion,
+                'area': area,
+                'warehouse': warehouse,
+                'locations': [self.unlist(l) for l in row.get('locations') or [] if self.unlist(l)],
+            })
+        return registros
+
     def classify_recipient_type(self, nombre_contratista, supervisor=None):
         """
         Clasifica recipient.type para el reporte 'vale_por_contratista'.

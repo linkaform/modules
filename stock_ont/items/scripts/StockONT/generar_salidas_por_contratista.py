@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import sys, re, time, simplejson
+import sys, time, simplejson
 from datetime import datetime
 from salida_de_materiales import Stock
 from consultar_material_estimado import Stock as MaterialEstimadoStock
@@ -41,65 +41,44 @@ class Stock(Stock):
         """
         return f"SAL-{datetime.now().strftime('%Y-%m-%d')}-{time.time_ns()}"
 
-    def get_tecnologias_vale(self, vale):
+    def get_indice_generaciones(self):
         """
-        Tecnologias del vale por generar, en MAYUSCULAS como se guardan en la
-        Salida (calculation.tecnologias = "FIBRA, COBRE", ver
-        build_vale_por_contratista()). Si no vienen, las del filtro `tecnologia`.
+        Indice de la forma Areas vales automaticos, consultada una sola vez:
+        {(area, warehouse): [generacion, ...]}, en valor interno. Un registro
+        con area "all" aplica a todas las areas de ese warehouse.
         """
-        tecnologias = (vale.get('calculation') or {}).get('tecnologias') or ''
-        if isinstance(tecnologias, str):
-            tecnologias = tecnologias.split(',')
-        tecnologias = {t.strip().upper() for t in tecnologias if isinstance(t, str) and t.strip()}
-        if not tecnologias:
-            filtro, _ = self.material_estimado.get_tecnologia_filtro()
-            tecnologias = {t.upper() for t in filtro}
-        return sorted(tecnologias)
+        indice = {}
+        for registro in self.get_registros_areas_vales_automaticos():
+            area = self.material_estimado.area_interna(registro['area'])
+            generaciones = indice.setdefault((area, registro['warehouse']), [])
+            if registro['generacion'] not in generaciones:
+                generaciones.append(registro['generacion'])
+        return indice
 
-    def existe_salida_pendiente(self, nombre_contratista, periodo, location=None, tecnologias=None):
+    def get_generaciones_vale(self, vale, indice):
         """
-        Busca una Salida de Material (FORM_ID_SALIDAS) no entregada del mismo
-        contratista y periodo, para no duplicarla al generar una salida
-        individual. El contratista se guarda en dos catalogos
-        (ver build_answers_recipient() / _unbuild_recipient()), por eso el $or.
-        Con `location` (salida por tecnico) solo cuenta la Salida de esa Location,
-        para que la de un tecnico no bloquee la de los demas del mismo contratista.
-        Con `tecnologias` (["FIBRA", "COBRE"]) solo cuenta la Salida que comparta
-        alguna, para que la de fibra no bloquee la de cobre. La Salida guarda la
-        tecnologia como texto ("FIBRA, COBRE", en cualquier orden), por eso se
-        compara por palabra; las Salidas sin tecnologia (anteriores a este
-        campo) cuentan siempre, porque no se sabe de cual son.
+        Generacion(es) de vales de la Salida: las de cada una de sus Areas
+        Almacen (calculation.areasAlmacen) para su warehouse (finalContratista),
+        sin repetidos. Si el area no esta en el indice se usa el registro con
+        area "all" de ese warehouse.
 
         Returns:
-            str | None: folio de la salida encontrada.
+            tuple[list[str], list[str]]: (generaciones, areas sin generacion).
+            Sin Areas Almacen, la Salida no tiene contra que buscar: se regresa
+            como area faltante ''.
         """
-        if not nombre_contratista or not periodo:
-            return None
-
-        query_answers = {
-            f"answers.{self.f['field_status_transferencia']}": {"$ne": "entregado"},
-            f"answers.{self.f['field_vale_periodo']}": periodo,
-            '$or': [
-                {f"answers.{self.f['obj_catalog_contratistas']}.{self.f['field_nombre_contratista']}": nombre_contratista},
-                {f"answers.{self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID}.{self.stk.WH.f['warehouse_dest']}": nombre_contratista},
-            ],
-        }
-        if location:
-            query_answers[f"answers.{self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID}.{self.stk.WH.f['warehouse_location_dest']}"] = location
-        if tecnologias:
-            field_tecnologia = f"answers.{self.f['field_vale_tecnologia']}"
-            regex_tecnologias = [re.compile(rf'\b{re.escape(t)}\b', re.IGNORECASE) for t in tecnologias]
-            # Va en $and porque query_answers ya tiene un $or (contratista)
-            query_answers['$and'] = [{'$or': [
-                {field_tecnologia: {'$in': regex_tecnologias}},
-                {field_tecnologia: {'$in': [None, '', []]}},  # no existe, null o vacio
-            ]}]
-
-        salida = next(iter(self.get_records(
-            form_id=self.FORM_ID_SALIDAS, query_answers=query_answers, select_columns=['folio']
-        ).limit(1)), None)
-
-        return salida.get('folio') if salida else None
+        warehouse = (vale.get('recipient') or {}).get('finalContratista')
+        areas = (vale.get('calculation') or {}).get('areasAlmacen') or []
+        if not areas:
+            return [], ['']
+        generaciones, sin_generacion = [], []
+        for area in areas:
+            encontradas = indice.get((area, warehouse)) or indice.get(('all', warehouse))
+            if not encontradas:
+                sin_generacion.append(area)
+                continue
+            generaciones.extend(g for g in encontradas if g not in generaciones)
+        return generaciones, sin_generacion
 
     def post_firmas_externas(self, firmas_externas):
         """
@@ -143,9 +122,15 @@ class Stock(Stock):
         POTOSI") solo se toman en cuenta las Ordenes de Servicio de esas areas,
         y con `tecnologia` ("fibra", "cobre", "all" o vacio = all) solo las
         formas de Orden de Servicio de esa tecnologia.
+        Con "allAreas": true en un recipient, las OS de ese contratista no se
+        filtran por `areas` (los demas si) y sale una sola Salida con todas sus
+        areas (ver build_filtro_por_recipients()).
         Si vienen varios se combinan:
-            - los que ya tienen una Salida pendiente en el periodo se omiten
-              y se reportan en `omitidas`; si son todos, se responde 409.
+            - las areas que ya van en una Salida pendiente del periodo (mismo
+              contratista / location, tecnologia y Area(s)) no se vuelven a
+              calcular y se reportan en `omitidas`, con el folio y las areas;
+              la Salida nueva lleva solo las que faltan. Si no queda ninguna,
+              se responde 409.
             - los que fallan al crearse se reportan en `errores`; si no se
               creo ninguna, se responde el error.
 
@@ -157,6 +142,11 @@ class Stock(Stock):
         Con filtro de contratistas, los pedidos que no generaron vale (sin OS en
         el periodo o sin material aplicable) se reportan en `sinProduccion`,
         ver get_sin_produccion().
+
+        Cada Salida guarda sus Areas Almacen en Area(s) y sus generaciones en
+        Generacion de vales, de la forma Areas vales automaticos (consultada
+        una sola vez). Si alguna de sus areas no tiene generacion para su
+        contratista, esa Salida no se crea y se reporta en `errores`.
 
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}, formato que
@@ -181,8 +171,13 @@ class Stock(Stock):
         areas = self.material_estimado.get_areas_filtro()
         tecnicos = filtro['tecnicos']
         hay_filtro = bool(contratistas or areas or tecnicos)
-        txt_filtro = self.material_estimado.describir_filtro(contratistas, areas, tecnicos)
+        txt_filtro = self.material_estimado.describir_filtro(
+            contratistas, areas, tecnicos, self.material_estimado.get_contratistas_todas_areas_txt(filtro)
+        )
 
+        # Con filtro, no se vuelven a calcular las areas que ya van en una Salida
+        # pendiente del periodo (ver filtrar_os_salida() en consultar_material_estimado.py)
+        self.material_estimado.excluir_salidas_pendientes = hay_filtro
         vales = self.material_estimado.consultar_material_estimado()
         # OS de tecnicos propios que no generan Salida (su tecnico no es Location en el catalogo)
         sin_location = self.material_estimado.tecnicos_sin_location
@@ -193,34 +188,18 @@ class Stock(Stock):
                 return self.add_sin_location({'status_code': 400, 'msg': msg_error}, sin_location)
             self.LKFException(f"No se pudo calcular el material estimado por contratista: {vales}")
 
-        # Antes de quitar los que ya tienen Salida pendiente: esos si tienen produccion
-        sin_produccion = self.get_sin_produccion(filtro, vales, sin_location)
+        omitidas = [
+            self.build_recipient_ref(nombre_contratista, location, folio=folio, areas=areas_omitidas)
+            for (nombre_contratista, location, folio), areas_omitidas in self.material_estimado.areas_omitidas.items()
+        ]
+        sin_produccion = self.get_sin_produccion(filtro, vales, sin_location, omitidas)
 
-        omitidas, errores = [], []
-        if hay_filtro:
-            if not vales:
-                return self.add_sin_location(
-                    {'status_code': 400, 'msg': f'No se encontraron órdenes de servicio para {txt_filtro} en el periodo indicado'},
-                    sin_location, sin_produccion
-                )
-
-            vales_por_generar = []
-            for vale in vales:
-                recipient = vale.get('recipient') or {}
-                nombre_contratista = recipient.get('finalContratista')
-                location = recipient.get('finalLocation')
-                folio_pendiente = self.existe_salida_pendiente(
-                    nombre_contratista, (vale.get('calculation') or {}).get('periodo'), location,
-                    self.get_tecnologias_vale(vale)
-                )
-                if folio_pendiente:
-                    omitidas.append(self.build_recipient_ref(nombre_contratista, location, folio=folio_pendiente))
-                else:
-                    vales_por_generar.append(vale)
-
-            if not vales_por_generar:
+        errores = []
+        if hay_filtro and not vales:
+            if omitidas:
                 pendientes = ', '.join(
-                    f'{o["folio"]} ("{o["finalContratista"]}"' + (f' / "{o["finalLocation"]}"' if o['finalLocation'] else '') + ')'
+                    f'{o["folio"]} ("{o["finalContratista"]}"' + (f' / "{o["finalLocation"]}"' if o['finalLocation'] else '')
+                    + (f' {", ".join(a.upper().replace("_", " ") for a in o["areas"])}' if o['areas'] else '') + ')'
                     for o in omitidas
                 )
                 return self.add_sin_location({
@@ -228,7 +207,32 @@ class Stock(Stock):
                     'msg': f'Ya existen Salidas pendientes para el periodo indicado: {pendientes}',
                     'omitidas': omitidas,
                 }, sin_location, sin_produccion)
-            vales = vales_por_generar
+            return self.add_sin_location(
+                {'status_code': 400, 'msg': f'No se encontraron órdenes de servicio para {txt_filtro} en el periodo indicado'},
+                sin_location, sin_produccion
+            )
+
+        # Generacion de vales de cada Salida (forma Areas vales automaticos, una sola consulta)
+        indice_generaciones = self.get_indice_generaciones()
+        vales_con_generacion = []
+        for vale in vales:
+            generaciones, sin_generacion = self.get_generaciones_vale(vale, indice_generaciones)
+            if sin_generacion:
+                recipient = vale.get('recipient') or {}
+                txt_areas = ', '.join(f'"{a.upper().replace("_", " ")}"' for a in sin_generacion if a)
+                detalle = (
+                    f'Sin Generación de vales en Areas vales automáticos para el área {txt_areas}' if txt_areas
+                    else 'La Salida no tiene Área Almacén para buscar su Generación de vales'
+                )
+                print(f"[ERROR] {recipient.get('finalContratista')}: {detalle}")
+                errores.append(self.build_recipient_ref(
+                    recipient.get('finalContratista'), recipient.get('finalLocation'),
+                    status_code=400, detail=detalle, areas=[a for a in sin_generacion if a],
+                ))
+                continue
+            vale.setdefault('calculation', {})['generacionVales'] = generaciones
+            vales_con_generacion.append(vale)
+        vales = vales_con_generacion
 
         # TODO: por ahora solo crea 10 vales de prueba, para no saturar la BD de Salidas de Materiales
         # quito el limite pero lo dejo comentado para pruebas locales, ya que el script puede ser llamado desde el Front y generar muchos vales de golpe.
@@ -281,7 +285,7 @@ class Stock(Stock):
             status_code = errores[0].get('status_code') or 500
             return self.add_sin_location({
                 'status_code': status_code if status_code >= 400 else 500,
-                'msg': f'No se pudo crear la Salida de Materiales para {txt_filtro}',
+                'msg': f'No se pudo crear la Salida de Materiales para {txt_filtro or "el periodo indicado"}',
                 'errores': errores,
                 'omitidas': omitidas,
             }, sin_location, sin_produccion)
@@ -309,7 +313,7 @@ class Stock(Stock):
             **extra,
         }
 
-    def get_sin_produccion(self, filtro, vales, sin_location):
+    def get_sin_produccion(self, filtro, vales, sin_location, omitidas=None):
         """
         Contratistas (y tecnicos, en los de tecnicos propios filtrados por
         finalLocation) pedidos en el filtro que no generaron vale: no tuvieron
@@ -325,6 +329,8 @@ class Stock(Stock):
             vales (list[dict]): vales calculados, antes de quitar los que ya
                 tienen Salida pendiente.
             sin_location (list[dict]): tecnicos_sin_location de material_estimado.
+            omitidas (list[dict]): los que no generaron vale porque todo lo suyo
+                ya va en una Salida pendiente: esos si tienen produccion.
 
         Returns:
             list[dict]: elementos de build_recipient_ref() (finalContratista /
@@ -332,8 +338,8 @@ class Stock(Stock):
         """
         me = self.material_estimado
         locations_con_vale = {}
-        for vale in vales or []:
-            recipient = vale.get('recipient') or {}
+        recipients_con_vale = [vale.get('recipient') or {} for vale in vales or []] + list(omitidas or [])
+        for recipient in recipients_con_vale:
             locations_con_vale.setdefault(recipient.get('finalContratista'), set()).add(
                 me.normalizar_tecnico(recipient.get('finalLocation')) if recipient.get('finalLocation') else None
             )

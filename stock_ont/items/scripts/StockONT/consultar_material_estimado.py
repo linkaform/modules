@@ -43,6 +43,11 @@ class Stock(Stock):
         # (se consulta al primer uso) y tecnicos de las OS que no son Location del contratista.
         self._locations_by_warehouse = None
         self.tecnicos_sin_location = []
+        # Solo para generar_salidas_por_contratista.py: no volver a calcular las
+        # areas que ya van en una Salida pendiente del periodo (ver
+        # get_salidas_pendientes()); las saltadas quedan en areas_omitidas.
+        self.excluir_salidas_pendientes = False
+        self.areas_omitidas = {}
         # Location por default de las Salidas (ver salida_de_materiales.py); como filtro equivale a no filtrar
         self.LOCATION_DEFAULT = 'Almacen Fibra'
 
@@ -641,6 +646,7 @@ class Stock(Stock):
           Cada contratista lleva sus propios tecnicos. Sin finalLocation (o con
           "Almacen Fibra") se toman todas sus OS. finalLocation solo se acepta
           para contratistas de tecnicos propios (su Salida va por tecnico).
+          Con "allAreas": true no se filtran sus OS por `areas` (los demas si).
         - Listas sueltas (formato anterior, por compatibilidad): `finalContratista`
           / `contratistas` / `contratista` y `finalLocation` / `tecnicos`. Los
           tecnicos aplican a todos los contratistas, como antes.
@@ -649,10 +655,12 @@ class Stock(Stock):
 
         Return:
             dict: {
-                grupos: [{contratistas, tecnicos}]  -> una consulta de OS por grupo,
+                grupos: [{contratistas, tecnicos, todas_areas}] -> una consulta de OS por grupo,
                 contratistas: list[str]             -> todos los contratistas pedidos,
                 tecnicos: list[str]                 -> todos los tecnicos pedidos,
                 tecnicos_por_contratista: dict|None -> None = los tecnicos aplican a todos,
+                contratistas_todas_areas: list[str] -> completos con allAreas: sin filtro de area,
+                tecnicos_todas_areas: dict          -> {contratista: [tecnicos con allAreas]},
                 error: str|None,
             }
         """
@@ -663,24 +671,39 @@ class Stock(Stock):
         contratistas = self.limpiar_contratistas(self.get_filtro_payload('finalContratista', 'contratistas', 'contratista'))
         tecnicos = self.limpiar_tecnicos(self.get_filtro_payload('finalLocation', 'tecnicos'))
         return {
-            'grupos': [{'contratistas': contratistas, 'tecnicos': tecnicos}],
+            'grupos': [{'contratistas': contratistas, 'tecnicos': tecnicos, 'todas_areas': False}],
             'contratistas': contratistas,
             'tecnicos': tecnicos,
             'tecnicos_por_contratista': None,
+            'contratistas_todas_areas': [],
+            'tecnicos_todas_areas': {},
             'error': None,
         }
+
+    def es_all_areas(self, recipient):
+        """ allAreas del recipient: solo true (o "true"); cualquier otro valor = false. """
+        valor = recipient.get('allAreas')
+        return valor is True or (isinstance(valor, str) and valor.strip().lower() == 'true')
 
     def build_filtro_por_recipients(self, recipients):
         """
         Arma el filtro de get_filtro_recipients() a partir de `recipients`.
-        Se separan en dos grupos, una consulta de OS cada uno:
+        Se separan en grupos, una consulta de OS cada uno:
             - con tecnico: contratistas con finalLocation, filtrados por sus tecnicos.
             - completos: contratistas sin finalLocation (o "Almacen Fibra"), todas sus OS.
-        Un contratista que viene en los dos grupos se queda solo en completos
-        (todas sus OS ya incluyen las de sus tecnicos); si estuviera en las dos
-        consultas, sus OS se sumarian dos veces.
+        y cada uno de esos, segun `allAreas`:
+            - con areas: solo las OS de las `areas` del payload (si vienen).
+            - todas las areas (allAreas: true): sin filtro de area.
+        allAreas aplica a lo que pide su recipient: sin finalLocation, al
+        contratista; con finalLocation, solo a esos tecnicos (los demas tecnicos
+        del mismo contratista siguen con `areas`). Un tecnico no puede estar en
+        dos consultas (sus OS se sumarian dos veces): si viene con y sin
+        allAreas, gana allAreas. Por lo mismo, un contratista que viene con y
+        sin finalLocation se queda solo en completos (todas sus OS ya incluyen
+        las de sus tecnicos), con allAreas si alguno de sus recipients lo trae.
         """
-        completos, tecnicos_por_contratista, errores = [], {}, []
+        completos, todas_areas, errores = [], [], []
+        tecnicos_por_contratista, tecnicos_todas_areas = {}, {}
         for recipient in recipients:
             if not isinstance(recipient, dict):
                 errores.append(f'Elemento de recipients no válido: {recipient}')
@@ -691,8 +714,11 @@ class Stock(Stock):
                 errores.append('Cada elemento de recipients debe traer finalContratista')
                 continue
 
+            all_areas = self.es_all_areas(recipient)
             tecnicos = self.limpiar_tecnicos(self.as_list(recipient.get('finalLocation')))
             for nombre in nombres:
+                if all_areas and nombre not in todas_areas:
+                    todas_areas.append(nombre)
                 if not tecnicos:
                     if nombre not in completos:
                         completos.append(nombre)
@@ -704,9 +730,13 @@ class Stock(Stock):
                 else:
                     lista = tecnicos_por_contratista.setdefault(nombre, [])
                     lista.extend(t for t in tecnicos if t not in lista)
+                    if all_areas:
+                        lista_todas = tecnicos_todas_areas.setdefault(nombre, [])
+                        lista_todas.extend(t for t in tecnicos if t not in lista_todas)
 
         for nombre in completos:
             tecnicos_por_contratista.pop(nombre, None)
+            tecnicos_todas_areas.pop(nombre, None)
 
         con_tecnico = list(tecnicos_por_contratista)
         todos_tecnicos = []
@@ -714,18 +744,54 @@ class Stock(Stock):
             todos_tecnicos.extend(t for t in tecnicos if t not in todos_tecnicos)
 
         grupos = []
-        if con_tecnico:
-            grupos.append({'contratistas': con_tecnico, 'tecnicos': todos_tecnicos})
-        if completos:
-            grupos.append({'contratistas': completos, 'tecnicos': []})
+        for es_todas_areas in (False, True):
+            con_tecnico_grupo, tecnicos_grupo = [], []
+            for nombre in con_tecnico:
+                todas = tecnicos_todas_areas.get(nombre, [])
+                tecnicos = [t for t in tecnicos_por_contratista[nombre] if (t in todas) == es_todas_areas]
+                if tecnicos:
+                    con_tecnico_grupo.append(nombre)
+                    tecnicos_grupo.extend(t for t in tecnicos if t not in tecnicos_grupo)
+            if con_tecnico_grupo:
+                grupos.append({'contratistas': con_tecnico_grupo, 'tecnicos': tecnicos_grupo, 'todas_areas': es_todas_areas})
+            completos_grupo = [n for n in completos if (n in todas_areas) == es_todas_areas]
+            if completos_grupo:
+                grupos.append({'contratistas': completos_grupo, 'tecnicos': [], 'todas_areas': es_todas_areas})
 
         return {
             'grupos': grupos,
             'contratistas': con_tecnico + completos,
             'tecnicos': todos_tecnicos,
             'tecnicos_por_contratista': tecnicos_por_contratista,
+            # allAreas: contratistas completos y, de los de tecnico, solo esos tecnicos
+            'contratistas_todas_areas': [n for n in completos if n in todas_areas],
+            'tecnicos_todas_areas': tecnicos_todas_areas,
             'error': '; '.join(errores) if errores else None,
         }
+
+    def es_todas_areas(self, filtro, nombre_contratista, location=None):
+        """
+        True si las OS del contratista (o, en la salida por tecnico, las de esa
+        Location) no se filtran por area: allAreas en su recipient.
+        """
+        if nombre_contratista in filtro.get('contratistas_todas_areas', []):
+            return True
+        if location:
+            return self.normalizar_tecnico(location) in filtro.get('tecnicos_todas_areas', {}).get(nombre_contratista, [])
+        return False
+
+    def tiene_todas_areas(self, filtro, nombre_contratista):
+        """ True si alguna parte del contratista (el o alguno de sus tecnicos) viene con allAreas. """
+        return (nombre_contratista in filtro.get('contratistas_todas_areas', [])
+                or bool(filtro.get('tecnicos_todas_areas', {}).get(nombre_contratista)))
+
+    def get_contratistas_todas_areas_txt(self, filtro):
+        """ Para describir_filtro(): completos con allAreas y los de tecnico con todos sus tecnicos en allAreas. """
+        nombres = list(filtro.get('contratistas_todas_areas', []))
+        for nombre, todas in filtro.get('tecnicos_todas_areas', {}).items():
+            if set(filtro['tecnicos_por_contratista'].get(nombre, [])) <= set(todas) and nombre not in nombres:
+                nombres.append(nombre)
+        return nombres
 
     def get_tecnicos_de_contratista(self, filtro, nombre_contratista):
         """
@@ -834,6 +900,142 @@ class Stock(Stock):
                     self._locations_by_warehouse.setdefault(warehouse, {})[self.normalizar_tecnico(location)] = location
         return self._locations_by_warehouse
 
+    def area_interna(self, area):
+        """ Area en valor interno de checkbox/select: "SAN LUIS POTOSI" -> "san_luis_potosi". """
+        return self.normalizar_area(area).lower().replace(' ', '_') if isinstance(area, str) else ''
+
+    def get_area_almacen_os(self, orden, data_copes):
+        """
+        Area Almacen (valor interno) de una OS, segun su COPE en el catalogo de
+        COPES. Se toma por COPE y no por el AREA de la OS porque una misma AREA
+        puede tener COPES de varias Areas Almacen (ej. TLAXCALA: TLAXCALA y TEHUACAN).
+        """
+        return self.area_interna(self.unlist((data_copes.get(orden.get('cope')) or {}).get('area_almacen')))
+
+    def get_areas_almacen(self, copes, data_copes):
+        """ Areas Almacen (valor interno, sin repetidos) de una lista de COPES. """
+        areas = []
+        for cope in copes or []:
+            area = self.area_interna(self.unlist((data_copes.get(cope) or {}).get('area_almacen')))
+            if area and area not in areas:
+                areas.append(area)
+        return areas
+
+    def get_salidas_pendientes(self, periodo, contratistas=None):
+        """
+        Salidas de Material (FORM_ID_SALIDAS) no entregadas del periodo, en una
+        sola consulta, para no volver a generar las areas que ya llevan (ver
+        filtrar_os_salida()). Con `contratistas`, solo las de esos. El
+        contratista se guarda en dos catalogos (ver build_answers_recipient()
+        en salida_de_materiales.py), por eso se leen los dos.
+
+        Returns:
+            list[dict]: [{folio, contratistas: set, location, tecnologias: set|None,
+            areas: set|None}]. tecnologias / areas en None = la Salida no tiene
+            el campo (anterior a el) y cuenta para todas.
+        """
+        obj_wh_dest = self.stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID
+        field_wh_dest = self.stk.WH.f['warehouse_dest']
+        field_location_dest = self.stk.WH.f['warehouse_location_dest']
+        obj_contratista = self.f['obj_catalog_contratistas']
+        field_contratista = self.f['field_nombre_contratista']
+
+        query_answers = {
+            f"answers.{self.f['field_status_transferencia']}": {"$ne": "entregado"},
+            f"answers.{self.f['field_vale_periodo']}": periodo,
+        }
+        if contratistas:
+            query_answers['$or'] = [
+                {f"answers.{obj_contratista}.{field_contratista}": {'$in': contratistas}},
+                {f"answers.{obj_wh_dest}.{field_wh_dest}": {'$in': contratistas}},
+            ]
+
+        records = self.cr.find({
+            'form_id': self.FORM_ID_SALIDAS,
+            'deleted_at': {'$exists': False},
+            **query_answers,
+        }, {
+            'folio': 1,
+            f'answers.{obj_contratista}': 1,
+            f'answers.{obj_wh_dest}': 1,
+            f"answers.{self.f['field_vale_tecnologia']}": 1,
+            f"answers.{self.f['field_vale_auto_area']}": 1,
+        })
+
+        pendientes = []
+        for record in records:
+            answers = record.get('answers', {})
+            data_contratista = answers.get(obj_contratista) or {}
+            data_wh_dest = answers.get(obj_wh_dest) or {}
+            nombres = {
+                self.unlist(data_contratista.get(field_contratista)),
+                self.unlist(data_wh_dest.get(field_wh_dest)),
+            } - {None, ''}
+
+            tecnologias = answers.get(self.f['field_vale_tecnologia']) or ''
+            if isinstance(tecnologias, str):
+                tecnologias = re.split(r'[,\s]+', tecnologias)
+            tecnologias = {t.strip().upper() for t in tecnologias if isinstance(t, str) and t.strip()}
+
+            areas = {self.area_interna(a) for a in self.as_list(answers.get(self.f['field_vale_auto_area']))} - {''}
+
+            pendientes.append({
+                'folio': record.get('folio'),
+                'contratistas': nombres,
+                'location': self.unlist(data_wh_dest.get(field_location_dest)),
+                'tecnologias': tecnologias or None,
+                'areas': areas or None,
+            })
+        print(f'... salidas pendientes del periodo {periodo}: {[p["folio"] for p in pendientes]}')
+        return pendientes
+
+    def get_salida_pendiente_os(self, salidas_pendientes, nombre_contratista, location, tecnologia, area_almacen):
+        """
+        Salida pendiente que ya cubre una OS: del mismo contratista y, en la
+        salida por tecnico (location), de la misma Location; que comparta la
+        tecnologia y el Area Almacen de la OS. Las Salidas sin tecnologia o sin
+        Area(s) (anteriores a esos campos) cubren todas.
+
+        Returns:
+            dict | None: elemento de get_salidas_pendientes().
+        """
+        for pendiente in salidas_pendientes:
+            if nombre_contratista not in pendiente['contratistas']:
+                continue
+            if location and self.normalizar_tecnico(pendiente['location']) != self.normalizar_tecnico(location):
+                continue
+            if pendiente['tecnologias'] is not None and (tecnologia or '').upper() not in pendiente['tecnologias']:
+                continue
+            if pendiente['areas'] is not None and area_almacen not in pendiente['areas']:
+                continue
+            return pendiente
+        return None
+
+    def filtrar_os_salida(self, folios_os, nombre_contratista, location, tecnologia, data_copes, areas_filtro, salidas_pendientes):
+        """
+        OS de un lote (contratista / area / tecnologia / location) que si van en
+        la Salida (tipo_reporte 'vale_por_contratista'):
+            - con `areas_filtro` (Areas Almacen del payload; vacia para los de
+              allAreas), solo las OS cuyo COPE es de esas Areas Almacen;
+            - sin las que ya cubre una Salida pendiente del periodo; esas se
+              acumulan en self.areas_omitidas por contratista / location /
+              folio, con sus Areas Almacen.
+        """
+        areas_filtro = {self.area_interna(a) for a in areas_filtro or []}
+        folios_salida = []
+        for orden in folios_os:
+            area_almacen = self.get_area_almacen_os(orden, data_copes)
+            if areas_filtro and area_almacen not in areas_filtro:
+                continue
+            pendiente = self.get_salida_pendiente_os(salidas_pendientes, nombre_contratista, location, tecnologia, area_almacen)
+            if pendiente:
+                areas = self.areas_omitidas.setdefault((nombre_contratista, location, pendiente['folio']), [])
+                if area_almacen and area_almacen not in areas:
+                    areas.append(area_almacen)
+                continue
+            folios_salida.append(orden)
+        return folios_salida
+
     def split_folios_by_tecnico(self, folios_os, nombre_contratista, tecnicos_filtro):
         """
         Reparte las OS de una conexion de tecnicos propios por su Tecnico, que es
@@ -868,15 +1070,24 @@ class Stock(Stock):
                 })
         return folios_by_location
 
-    def describir_filtro(self, contratistas, areas, tecnicos=None):
-        """ 'los contratistas "A", "B" en las áreas "TLAXCALA" de los técnicos "X"', para los mensajes de error. """
+    def describir_filtro(self, contratistas, areas, tecnicos=None, contratistas_todas_areas=None):
+        """
+        'los contratistas "A", "B" en las áreas "TLAXCALA" de los técnicos "X"', para los mensajes de error.
+        Los de allAreas van aparte: '... y el contratista "C" en todas las áreas'.
+        """
+        todas_areas = [c for c in contratistas or [] if c in (contratistas_todas_areas or [])]
+        contratistas = [c for c in contratistas or [] if c not in todas_areas]
+
         partes = []
         if contratistas:
             partes.append(self.format_nombres_contratistas(contratistas))
-        if areas:
+        if areas and (contratistas or not todas_areas):
             lista = ', '.join(f'"{a}"' for a in areas)
             partes.append(f'el área {lista}' if len(areas) == 1 else f'las áreas {lista}')
         texto = ' en '.join(partes)
+        if todas_areas:
+            txt_todas = f'{self.format_nombres_contratistas(todas_areas)} en todas las áreas'
+            texto = f'{texto} y {txt_todas}' if texto else txt_todas
         if tecnicos:
             lista = ', '.join(f'"{t}"' for t in tecnicos)
             txt_tecnicos = f'el técnico {lista}' if len(tecnicos) == 1 else f'los técnicos {lista}'
@@ -1285,8 +1496,9 @@ class Stock(Stock):
             areas_filtro = self.get_areas_filtro()
         else:
             filtro = {
-                'grupos': [{'contratistas': [], 'tecnicos': []}],
-                'contratistas': [], 'tecnicos': [], 'tecnicos_por_contratista': None, 'error': None,
+                'grupos': [{'contratistas': [], 'tecnicos': [], 'todas_areas': False}],
+                'contratistas': [], 'tecnicos': [], 'tecnicos_por_contratista': None,
+                'contratistas_todas_areas': [], 'tecnicos_todas_areas': {}, 'error': None,
             }
             areas_filtro = []
             self.current_record['answers'].pop('6a032714b2194f0f517accc2', None)
@@ -1352,14 +1564,16 @@ class Stock(Stock):
                     verbo = 'no existe' if len(no_encontrados) == 1 else 'no existen'
                     msg = f'{self.format_nombres_contratistas(no_encontrados)} {verbo} en el catálogo de Contratistas'
                     return self.set_status('error', msg[0].upper() + msg[1:])
-            params_grupos.append((conexiones_contratista, expedientes_contratista, grupo['tecnicos']))
+            # allAreas: el grupo no se filtra por area
+            areas_grupo = None if grupo.get('todas_areas') else areas_os
+            params_grupos.append((conexiones_contratista, expedientes_contratista, grupo['tecnicos'], areas_grupo))
 
         records_orden_servicio = itertools.chain.from_iterable(
             self.get_records_orden_de_servicio(
                 desde, hasta, tecnologia, conexiones=conexiones, copes=copes, expedientes=expedientes,
-                areas=areas_os, tecnicos=tecnicos
+                areas=areas_grupo, tecnicos=tecnicos
             )
-            for conexiones, expedientes, tecnicos in params_grupos
+            for conexiones, expedientes, tecnicos, areas_grupo in params_grupos
         )
         # print('records_orden_servicio =',list(records_orden_servicio))
         # stop
@@ -1367,7 +1581,12 @@ class Stock(Stock):
         group_conexiones, dict_email_id_conexion, dict_folios_reclamados = self.get_conexiones_orden_servicio(records_orden_servicio)
 
         hay_filtro = bool(contratistas_filtro or areas_filtro or tecnicos_filtro)
-        msg_sin_os_filtro = f'No se encontraron órdenes de servicio para {self.describir_filtro(contratistas_filtro, areas_filtro, tecnicos_filtro)} en el periodo indicado'
+        msg_sin_os_filtro = f'No se encontraron órdenes de servicio para {self.describir_filtro(contratistas_filtro, areas_filtro, tecnicos_filtro, self.get_contratistas_todas_areas_txt(filtro))} en el periodo indicado'
+
+        # Salidas: las areas que ya van en una Salida pendiente del periodo no se repiten
+        salidas_pendientes = []
+        if type_report == 'vale_por_contratista' and self.excluir_salidas_pendientes:
+            salidas_pendientes = self.get_salidas_pendientes(f'{desde} - {hasta}', contratistas_filtro)
 
         if not group_conexiones:
             if hay_filtro:
@@ -1393,10 +1612,13 @@ class Stock(Stock):
                 type_report == 'vale_por_contratista'
                 and self.classify_recipient_type(nombre_contratista) == 'tecnico_propio'
             )
+            # allAreas (el contratista o alguno de sus tecnicos): no se descartan
+            # areas aqui; en la salida por tecnico se filtra por Location en filtrar_os_salida()
+            todas_areas = self.tiene_todas_areas(filtro, nombre_contratista)
 
             for area_to, data_tecnologia in data_area.items():
                 # Red de seguridad: solo las areas solicitadas (el query ya viene filtrado)
-                if areas_os and self.normalizar_area(area_to) not in areas_os:
+                if areas_os and not todas_areas and self.normalizar_area(area_to) not in areas_os:
                     continue
                 for tecnologia_to, data_location in data_tecnologia.items():
                     for location_to, folios_os in data_location.items():
@@ -1409,6 +1631,14 @@ class Stock(Stock):
                             lotes = {None: folios_os}
 
                         for location_salida, folios_lote in lotes.items():
+                            if type_report == 'vale_por_contratista':
+                                folios_lote = self.filtrar_os_salida(
+                                    folios_lote, nombre_contratista, location_salida, tecnologia_to, data_copes,
+                                    [] if self.es_todas_areas(filtro, nombre_contratista, location_salida) else areas_filtro,
+                                    salidas_pendientes
+                                )
+                                if not folios_lote:
+                                    continue
                             rows_materiales, folios_considerados_fibra, folios_considerados_cobre, no_aplican_fibra, no_aplican_cobre, msgs_no_aplica = self.calcular_material_estimado(
                                 folios_lote, dict_productos, tipos_tarea_para_material, kits_products, nombre_contratista, type_report
                             )
@@ -1426,6 +1656,10 @@ class Stock(Stock):
                             total_no_aplican.extend(msgs_no_aplica)
 
         if hay_filtro and not total_rows_materiales:
+            if self.areas_omitidas:
+                # Todo lo encontrado ya va en Salidas pendientes: no es error de
+                # "sin OS", generar_salidas_por_contratista.py responde 409
+                return []
             return self.set_status('error', msg_sin_os_filtro)
 
         if not self.front_request:
@@ -1573,6 +1807,8 @@ class Stock(Stock):
                 "calculation": {
                     "periodo": periodo,
                     "areas": self.list_to_str([a.upper().replace('_', ' ') for a in vale['areas']]),
+                    # Area(s) de la Salida: las Areas Almacen (por COPE) donde hubo OS con material
+                    "areasAlmacen": self.get_areas_almacen(vale['copes'], data_copes),
                     "tecnologias": self.list_to_str(vale['tecnologias']),
                     "instalacionesCount": vale['instalacionesCount'],
                 },
