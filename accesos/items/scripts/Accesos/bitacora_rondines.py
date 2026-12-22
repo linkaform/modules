@@ -1,5 +1,5 @@
 # coding: utf-8
-import datetime, sys, simplejson, traceback
+import datetime, re, sys, simplejson, traceback
 from copy import deepcopy
 from bson import ObjectId
 
