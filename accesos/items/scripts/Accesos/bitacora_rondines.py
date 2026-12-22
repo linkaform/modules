@@ -1,5 +1,5 @@
 # coding: utf-8
-import datetime, sys, simplejson, traceback
+import datetime, re, sys, simplejson, traceback
 from copy import deepcopy
 from bson import ObjectId
 
@@ -123,7 +123,8 @@ class Accesos(Accesos):
             }}
         if rol:
             match["$match"].update(
-                {f"answers.{self.f['grupo_roles']}.{self.ROL_CATALOG_OBJ_ID}.{self.f['rol']}": {"$in": rol}}
+                {f"answers.{self.f['grupo_roles']}.{self.ROL_CATALOG_OBJ_ID}.{self.f['rol']}": {
+                    "$in": [re.compile(f"^{re.escape(str(r).strip())}$", re.IGNORECASE) for r in rol]}}
                 )
         query = [
             match,
