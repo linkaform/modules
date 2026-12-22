@@ -227,7 +227,17 @@ class GenerarExcelOcs( Produccion_PCI ):
         fol_oc, id_oc = val.split(' | ', 1)
         return fol_oc, f"https://app.linkaform.com/#/records/detail/{id_oc}"
     
-    def generar_xls(self, records_xls):
+    def generar_xls(self, records_xls, filas):
+        """
+        Genera el archivo Excel, le aplica los estilos y lo carga a Linkaform
+
+        records_xls: lista de renglones, cada elemento es un renglón del Excel (una lista vacía es un renglón en blanco)
+        filas: números de renglón donde se aplican estilos. Se calculan en generar_excel_ocs
+               conforme se arman los renglones, por eso aquí no se deben poner números fijos
+            - negrita: lista de renglones que llevan negrita
+            - inicio_descuentos / fin_descuentos: primer y último renglón del bloque TOTAL DESCUENTO
+            - tecnicos: renglón del encabezado de la tabla de técnicos (NOMINA)
+        """
         date = datetime.now().strftime("%Y_%m_%d_%H_%M_%S_%f")
         default_name_xls = f'output_{date}.xlsx'
         file_name = f"/tmp/{default_name_xls}"
@@ -284,22 +294,24 @@ class GenerarExcelOcs( Produccion_PCI ):
         ws.merge_cells('A1:C1')
         titulo_nombre_contratista.alignment = Alignment(horizontal='center', vertical='center')
 
-        # Area titulo TOTAL DESCUENTO
-        titulo_total_descuento = ws['A13']
+        # Area titulo TOTAL DESCUENTO, abarca todos los renglones de descuentos en la columna A
+        inicio_descuentos, fin_descuentos = filas['inicio_descuentos'], filas['fin_descuentos']
+        titulo_total_descuento = ws[ f"A{inicio_descuentos}" ]
         titulo_total_descuento.value = 'TOTAL DESCUENTO'
-        ws.merge_cells('A13:A21')
+        ws.merge_cells( f"A{inicio_descuentos}:A{fin_descuentos}" )
         titulo_total_descuento.alignment = Alignment(horizontal='center', vertical='center')
         titulo_total_descuento.font = fuente_negrita
         titulo_total_descuento.fill = relleno_purpura
 
         # Celdas donde lleva negrita
+        fila_tecnicos = filas['tecnicos']
         for l in ['A', 'B', 'C', 'D', 'E']:
-            for c in [2, 10, 21, 23, 25, 26, 27, 28, 30]:
+            for c in filas['negrita']:
                 ws[ f"{l}{c}" ].font = fuente_negrita
             
             # Renglon titulo del area donde se ponen los renglones de NOMINA
-            ws[ f"{l}30" ].fill = relleno_crema
-            ws[ f"{l}30" ].alignment = centrado
+            ws[ f"{l}{fila_tecnicos}" ].fill = relleno_crema
+            ws[ f"{l}{fila_tecnicos}" ].alignment = centrado
         
         wrkb.save(file_name)
 
@@ -411,7 +423,7 @@ class GenerarExcelOcs( Produccion_PCI ):
         # for name_contratista, data_descuentos in group_Descuentos.items():
         #     print(f'\n === === === {name_contratista} === === ===')
         
-        GRUPOS_NOMINA = ['nómina', 'imss', 'infonavit', 'ptu']
+        GRUPOS_NOMINA = ['nómina', 'imss', 'infonavit', 'ptu', 'aguinaldo']
         GRUPOS_EXTRA = ['prestamo', 'adeudo', 'vehiculo', 'ahorro']
 
         rows_descuentos, rows_tecnicos = [], [['TECNICO', 'TOTAL', 'OBSERVACIONES', 'PERIODO', 'CONCEPTO']]
@@ -545,6 +557,13 @@ class GenerarExcelOcs( Produccion_PCI ):
 
             rows_xls.append( [ name_contratista.upper() ] )
             rows_xls.append( [ '', 'CTD', 'TOTAL A FACTURAR' ] )
+
+            # Posiciones para los estilos del Excel:
+            # cada elemento de rows_xls es un renglón, así que len(rows_xls) después de un append
+            # es el número del renglón recién agregado, y len(rows_xls) + 1 es el siguiente por agregar.
+            # Para poner en negrita un renglón nuevo, agregar después de su append:
+            #     filas_negrita.append( len(rows_xls) )
+            filas_negrita = [ len(rows_xls) ]
             
             total_monto_bonos, total_cantidad_bonos, subtotal_sin_descuentos = 0, 0, 0
             ordenes_de_compra = set()
@@ -580,6 +599,7 @@ class GenerarExcelOcs( Produccion_PCI ):
             rows_xls.append( [ 'BONO PRODUCTIVIDAD', total_cantidad_bonos, self.add_coma(total_monto_bonos) ] )
             subtotal_sin_descuentos += total_monto_bonos
             rows_xls.append( [ 'SUBTOTAL SIN DESCUENTOS', '', self.add_coma(subtotal_sin_descuentos) ] )
+            filas_negrita.append( len(rows_xls) )
             rows_xls.append([])
             rows_xls.append([])
 
@@ -597,15 +617,31 @@ class GenerarExcelOcs( Produccion_PCI ):
             iva = subtotal * 0.16 # cuidado que hay contratistas donde aplica el 8%
             total = subtotal + iva
 
+            # Bloque de descuentos. Su tamaño depende de GRUPOS_NOMINA y GRUPOS_EXTRA (ver process_descuentos)
+            # El último renglón del bloque es el TOTAL DESCUENTO
+            inicio_descuentos = len(rows_xls) + 1
             rows_xls.extend( tabla_descuentos )
+            fin_descuentos = len(rows_xls)
+            filas_negrita.append( fin_descuentos )
+
             rows_xls.append([])
             rows_xls.append(['APLICA AHORRO IMSS / INFONAVIT', '', 0])
+            filas_negrita.append( len(rows_xls) )
             rows_xls.append([])
+
+            # Bloque de totales, todos sus renglones llevan negrita
+            inicio_totales = len(rows_xls) + 1
             rows_xls.append(['TOTAL A FACTURAR SIN IVA', '', self.add_coma( subtotal )])
             rows_xls.append(['IVA', '', self.add_coma( map_totales.get('iva', 0) )])
             rows_xls.append(['RESICO', '', self.add_coma( map_totales.get('retencion_resico', 0) )])
             rows_xls.append(['Total con IVA', '', self.add_coma( map_totales.get('total', 0) )])
+            filas_negrita.extend( range(inicio_totales, len(rows_xls) + 1) )
+
             rows_xls.append([])
+
+            # Tabla de técnicos, su primer renglón es el encabezado
+            fila_tecnicos = len(rows_xls) + 1
+            filas_negrita.append( fila_tecnicos )
             rows_xls.extend( tabla_tecnicos )
 
             kwargs_fields['69cace87bba91641eb8c3f6a'] = round(monto_descuentos, 2)
@@ -615,7 +651,13 @@ class GenerarExcelOcs( Produccion_PCI ):
             kwargs_fields['69cace87bba91641eb8c3f6d'] = round(self.str_to_float(map_totales.get('retencion_resico', 0)), 2)
             kwargs_fields['69cace87bba91641eb8c3f6e'] = round(self.str_to_float(map_totales.get('total', 0)), 2)
 
-            excel_ocs = self.generar_xls(rows_xls)
+            filas = {
+                'negrita': filas_negrita,
+                'inicio_descuentos': inicio_descuentos,
+                'fin_descuentos': fin_descuentos,
+                'tecnicos': fila_tecnicos,
+            }
+            excel_ocs = self.generar_xls(rows_xls, filas)
             if not excel_ocs:
                 continue
             
