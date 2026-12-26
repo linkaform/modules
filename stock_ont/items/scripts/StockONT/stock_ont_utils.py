@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import sys, simplejson, random, requests
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
 from pytz import timezone, utc
@@ -761,12 +762,20 @@ class Stock(Stock):
         if extra_filter:
             mango_query['selector']['answers'].update(extra_filter)
         
-        record = self.lkf_api.search_catalog(catalog_id, mango_query, jwt_settings_key=jwt_settings_key)
+        # Al generar muchas Salidas se busca el mismo almacen / contratista en cada
+        # una: se guarda la fila cruda durante la ejecucion. Lo que no se encuentra
+        # no se guarda, porque puede crearse despues (ver create_transportista_catalog()).
+        if not hasattr(self, '_catalog_rows'):
+            self._catalog_rows = {}
+        cache_key = simplejson.dumps([catalog_id, mango_query['selector'], jwt_settings_key], sort_keys=True, default=str)
+        row = self._catalog_rows.get(cache_key)
+        if row is None:
+            record = self.lkf_api.search_catalog(catalog_id, mango_query, jwt_settings_key=jwt_settings_key)
+            if not record:
+                return None
+            row = self._catalog_rows[cache_key] = record[0]
 
-        if not record:
-            return None
-
-        return self._format_catalog_row(record[0], filter_field, field_map, rdOnly_fields, field_as_select)
+        return self._format_catalog_row(row, filter_field, field_map, rdOnly_fields, field_as_select)
 
     def _format_catalog_row(self, row, filter_field, field_map, rdOnly_fields=True, field_as_select=[]):
         """
@@ -914,7 +923,8 @@ class Stock(Stock):
 
         # move_in / move_out (stock_one_many_one)
         move_group = f['move_group']
-        for move_type, sign in (('in', 1), ('out', -1)):
+        queries_moves = []
+        for move_type in ('in', 'out'):
             if move_type == 'in':
                 wh_obj, wh_field, loc_field = stk.WH.WAREHOUSE_LOCATION_DEST_OBJ_ID, f['warehouse_dest'], f['warehouse_location_dest']
             else:
@@ -922,7 +932,10 @@ class Stock(Stock):
 
             query = [
                 {'$match': {
-                    'deleted_at': {'$exists': False},
+                    # Equivale a deleted_at $exists False, pero sin que Mongo pueda elegir
+                    # el indice deleted_at_1: con el recorria toda la coleccion (~3M de
+                    # registros) en lugar de solo los de estas formas (~24 mil).
+                    '$expr': {'$eq': [{'$type': '$deleted_at'}, 'missing']},
                     'form_id': {'$in': stk.STOCK_ONE_MANY_ONE_FORMS},
                     f"answers.{wh_obj}.{wh_field}": warehouse,
                     f"answers.{wh_obj}.{loc_field}": location,
@@ -955,7 +968,13 @@ class Stock(Stock):
                     'total': {'$sum': f"$answers.{move_group}.{f['move_group_qty']}"},
                 }},
             ]
-            sum_by_pair(stk.cr.aggregate(query), sign)
+            queries_moves.append(query)
+
+        # Son las consultas mas pesadas y no dependen entre si: se lanzan a la vez
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            rows_in, rows_out = executor.map(lambda q: list(stk.cr.aggregate(q)), queries_moves)
+        sum_by_pair(rows_in, 1)
+        sum_by_pair(rows_out, -1)
 
         # adjustments (stock_adjustments_moves)
         grading_group = f['grading_group']

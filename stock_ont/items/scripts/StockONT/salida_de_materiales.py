@@ -30,16 +30,16 @@ class Stock(Stock):
             'delivered': 'entregado',
         }
 
-    def post_salida_materiales(self, answers):
+    def build_metadata_salida(self, answers):
         """
-        Crea el registro en la forma de Salida de Material
+        Arma el registro a crear en la forma de Salida de Material
         (form_id FORM_ID_SALIDAS) con las respuestas ya armadas.
 
         Args:
             answers (dict): respuestas {field_id: valor} a guardar.
 
         Returns:
-            dict: respuesta de `lkf_api.post_forms_answers`.
+            dict: metadata lista para enviarse a la API.
         """
         metadata = self.lkf_api.get_metadata(self.FORM_ID_SALIDAS, user_id=self.record_user_id)
         metadata.update({
@@ -59,7 +59,19 @@ class Stock(Stock):
         # folio para poder localizar el registro despues (actualizar/consultar),
         # igual que TRASPASO-<n> en post_stock_one_many_one.
         metadata['folio'] = self.data.get('id')
-        return self.lkf_api.post_forms_answers(metadata)
+        return metadata
+
+    def post_salida_materiales(self, answers):
+        """
+        Crea el registro en la forma de Salida de Material.
+
+        Args:
+            answers (dict): respuestas {field_id: valor} a guardar.
+
+        Returns:
+            dict: respuesta de `lkf_api.post_forms_answers`.
+        """
+        return self.lkf_api.post_forms_answers(self.build_metadata_salida(answers))
 
     def format_delivery_type(self, is_foranea):
         """
@@ -243,8 +255,9 @@ class Stock(Stock):
             self.f['field_vale_tecnologia']: calculation_data.get('tecnologias'),
             self.f['field_vale_num_instalaciones']: calculation_data.get('instalacionesCount'),
         }
-        # Checkbox Area(s) y Generacion de vales (valores internos, ver
-        # generar_salidas_por_contratista.py); solo si vienen
+        # Area(s) (checkbox, lista) y Generacion de vales (selector, un solo
+        # valor en texto), en valor interno, ver
+        # generar_salidas_por_contratista.py; solo si vienen
         if calculation_data.get('areasAlmacen'):
             answers[self.f['field_vale_auto_area']] = calculation_data['areasAlmacen']
         if calculation_data.get('generacionVales'):

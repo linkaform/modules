@@ -15,7 +15,7 @@ confirmar que sean los correctos para la forma/catalogos de Accesos que
 disparen este script (marcados con TODO donde no hay una forma equivalente
 clara en el original).
 """
-import sys, re, itertools, pyexcel
+import sys, re, time, itertools, pyexcel
 from linkaform_api import settings
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
@@ -48,6 +48,10 @@ class Stock(Stock):
         # get_salidas_pendientes()); las saltadas quedan en areas_omitidas.
         self.excluir_salidas_pendientes = False
         self.areas_omitidas = {}
+        # Solo para generar_salidas_por_contratista.py: {(area, warehouse): [generacion]}
+        # para sacar una Salida por Generacion de vales (ver split_folios_by_generacion()).
+        # None = no se separa por generacion.
+        self.indice_generaciones = None
         # Location por default de las Salidas (ver salida_de_materiales.py); como filtro equivale a no filtrar
         self.LOCATION_DEFAULT = 'Almacen Fibra'
 
@@ -115,8 +119,24 @@ class Stock(Stock):
             'connection_email_2': 'f1054000a010000000000007',
             'area': 'f1054000a0100000000000a2',
             'cope': 'f1054000a010000000000002',
-            'fecha_liquidacion_1': 'f1054000a02000000000fa02',
-            'fecha_liquidacion_2': '5a1eecfbb43fdd65914505a1',
+        }
+        # Dias antes de `desde` en que pudo crearse una OS del periodo. Los campos de
+        # answers (fecha de liquidacion, COPE, tecnico) no tienen indice y son millones
+        # de OS; con created_at se usa el indice form_id + created_at. Las OS se cargan
+        # ya liquidadas o pocos dias antes (maximo visto: 14 dias en fibra, 34 en cobre).
+        self.DIAS_MARGEN_CREACION_OS = 60
+        # Campos de la OS cuyo id cambia segun la tecnologia de la forma
+        self.orden_servicio_fields_by_tecnologia = {
+            'fibra': {
+                'expediente': 'f1054000a0100000000000d6',
+                'fecha_liquidacion': 'f1054000a02000000000fa02',
+                'tecnico': '5eb091915ae0d087df1163de', # Tecnico PIC: siempre viene lleno, f1054000a02000000000fa04 no
+            },
+            'cobre': {
+                'expediente': 'f1054000a010000000000007',
+                'fecha_liquidacion': '5a1eecfbb43fdd65914505a1',
+                'tecnico': '59e1280bb43fdd7cd6fc9f63',
+            },
         }
 
         # field_id donde se adjunta el Excel de resultado y de la forma que dispara este script
@@ -353,11 +373,41 @@ class Stock(Stock):
         return forms
 
     def get_records_orden_de_servicio(self, desde, hasta, tecnologia, conexiones=None, copes=None, expedientes=None, areas=None, tecnicos=None):
-        print(f'... consultando OS desde {desde} hasta {hasta}')
         """
         Consulta los registros de Orden de Servicio dentro del periodo indicado y los agrupa por conexion.
+
+        Se hace un query por tecnologia y se juntan los resultados: fecha de
+        liquidacion, expediente y tecnico tienen otro id en fibra que en cobre, y
+        en un solo query obligaban a usar $or. Una conexion con OS de ambas sale en
+        dos grupos; get_conexiones_orden_servicio() los junta.
         """
+        tecnologias, _ = self.normalizar_tecnologias(tecnologia)
+        nombres_tecnicos = self.get_nombres_tecnicos_os(tecnicos)
+        return itertools.chain.from_iterable(
+            self.get_records_os_by_tecnologia(
+                desde, hasta, tec, conexiones=conexiones, copes=copes, expedientes=expedientes,
+                areas=areas, nombres_tecnicos=nombres_tecnicos
+            )
+            for tec in ('fibra', 'cobre') if tec in tecnologias
+        )
+
+    def get_nombres_tecnicos_os(self, tecnicos):
+        """
+        Nombres para filtrar el Tecnico de la OS con un $in exacto (sin regex, que
+        no aprovecha bien los indices): el normalizado (MAYUSCULAS, sin espacios de
+        mas) y, si es distinto, como esta escrito en el catalogo de Locations.
+        """
+        nombres = list(tecnicos or [])
+        if nombres:
+            for locations in self.get_locations_by_warehouse().values():
+                nombres.extend(locations[t] for t in tecnicos if t in locations and locations[t] not in nombres)
+        return nombres
+
+    def get_records_os_by_tecnologia(self, desde, hasta, tecnologia, conexiones=None, copes=None, expedientes=None, areas=None, nombres_tecnicos=None):
+        """ Query de get_records_orden_de_servicio() para una sola tecnologia ("fibra" o "cobre"). """
+        print(f'... consultando OS de {tecnologia} desde {desde} hasta {hasta}')
         f = self.orden_servicio_fields
+        f_tec = self.orden_servicio_fields_by_tecnologia[tecnologia]
         forms_os = self.get_forms_by_tecnologia(tecnologia)
 
         data_project = {
@@ -383,7 +433,7 @@ class Stock(Stock):
             'metros_bajante': {'$ifNull': ['$answers.f1054000a0200000000000d7', '$answers.f1054000a020000000000007']},
             'mts_adicionales': '$answers.f1054000a020000000000bd7',
             'record_id': '$_id',
-            'tecnico': {'$ifNull': ['$answers.f1054000a02000000000fa04', '$answers.59e1280bb43fdd7cd6fc9f63']},
+            'tecnico': f'$answers.{f_tec["tecnico"]}',
             'tecnico_pic': '$answers.5eb091915ae0d087df1163de',
             'telefono': '$answers.f1054000a010000000000005',
             # 'tipo_de_material': {'$ifNull': [f'$answers.{self.field_id_tipo_material}', 'telmex/condumex']},
@@ -396,12 +446,10 @@ class Stock(Stock):
         match_query = {
             'form_id': {'$in': forms_os},
             'deleted_at': {'$exists': False},
+            'created_at': {'$gte': datetime.strptime(str(desde)[:10], '%Y-%m-%d') - relativedelta(days=self.DIAS_MARGEN_CREACION_OS)},
             # 'answers.633d9f63eb936fb6ec9bf580': {'$nin': ['degradado']}, # 20260821 Gil solicita que si salgan los degradados
             # 'answers.6a0be77a2b38ce3a6333e3fc': {'$nin': ['sí']}, # ¿Vale de Materiales? # 20260821 Gil solicita que salgan estos datos
-            '$or': [
-                {f'answers.{f["fecha_liquidacion_1"]}': {'$gte': f'{desde}', '$lte': f'{hasta} 23:59:59'}},
-                {f'answers.{f["fecha_liquidacion_2"]}': {'$gte': f'{desde}', '$lte': f'{hasta} 23:59:59'}},
-            ]
+            f'answers.{f_tec["fecha_liquidacion"]}': {'$gte': f'{desde}', '$lte': f'{hasta} 23:59:59'},
         }
 
         # Para la intefaz de SIGA si deben estar activos los filtros de degradados y vale de materiales
@@ -413,19 +461,15 @@ class Stock(Stock):
             # Filtro por contratista: la OS entra si su connection_id es del
             # contratista o, en su defecto (sin connection_id), si su expediente
             # es de uno de sus tecnicos. Asi nunca se traen OS de otra conexion.
-            # Va en $and porque match_query ya tiene un $or (fechas).
             # El expediente se manda como int y str (en la OS puede venir como texto).
             exps = list(expedientes) + [str(e) for e in expedientes]
-            match_query['$and'] = [{'$or': [
+            match_query['$or'] = [
                 {'connection_id': {'$in': conexiones or []}},
                 {
                     'connection_id': None, # no existe o es null -> se asigna por expediente
-                    '$or': [
-                        {f'answers.{f["connection_email_1"]}': {'$in': exps}},
-                        {f'answers.{f["connection_email_2"]}': {'$in': exps}},
-                    ],
+                    f'answers.{f_tec["expediente"]}': {'$in': exps},
                 },
-            ]}]
+            ]
         elif conexiones:
             match_query['connection_id'] = {'$in': conexiones}
         if copes:
@@ -433,32 +477,23 @@ class Stock(Stock):
         if areas:
             # En la OS el area se guarda en valor interno: "SAN LUIS POTOSI" -> "san_luis_potosi"
             match_query[f'answers.{f["area"]}'] = {'$in': [a.lower().replace(' ', '_') for a in areas]}
-        if tecnicos:
-            # El nombre del tecnico puede venir con espacios de mas o en minusculas en la OS.
-            # Va en $and porque match_query ya tiene un $or (fechas).
-            regex_tecnicos = [
-                re.compile(r'^\s*' + r'\s+'.join(re.escape(p) for p in t.split()) + r'\s*$', re.IGNORECASE)
-                for t in tecnicos
-            ]
-            match_query.setdefault('$and', []).append({'$or': [
-                {'answers.f1054000a02000000000fa04': {'$in': regex_tecnicos}},
-                {'answers.59e1280bb43fdd7cd6fc9f63': {'$in': regex_tecnicos}},
-            ]})
+        if nombres_tecnicos:
+            match_query[f'answers.{f_tec["tecnico"]}'] = {'$in': nombres_tecnicos}
 
         # print('+++ +++ +++ match_query =',match_query)
+        # stop
 
-        return self.cr_admin.aggregate([
+        t_inicio = time.time()
+        records = self.cr_admin.aggregate([
             {'$match': match_query},
-            # {'$limit': 100}, # TODO : quitar este limit... lo puse para pruebas en preprod
             {'$project': data_project},
             {'$group': {
                 '_id': {'connection_email': '$connection_email'},
                 'folios': {'$push': data_push},
             }},
         ], allowDiskUse=True)
-
-    
-
+        print(f'[TIEMPO] query de OS {tecnologia}: {time.time() - t_inicio:.1f}s', flush=True)
+        return records
 
     def get_contratista_by_expediente(self, expediente_os):
         """
@@ -514,13 +549,18 @@ class Stock(Stock):
         grupo_conexiones, email_id_expediente = {}, {}
         folios_reclamados_y_expediente = {'reclamados': 0, 'por_expediente': 0}
         default_location = self.LOCATION_DEFAULT
+        # Un expediente puede venir en fibra y en cobre: se busca una sola vez
+        conexion_by_expediente = {}
 
         for orden_servicio in records_orden_servicio:
             email_o_expediente = orden_servicio.get('_id', {}).get('connection_email')
 
             # Si el registro no tiene conexión se debe obtener a quien le pertenece el registro con el expediente
             if self.es_expediente(email_o_expediente):
-                email_connection, id_connection = self.get_contratista_by_expediente( email_o_expediente )
+                expediente = int(email_o_expediente)
+                if expediente not in conexion_by_expediente:
+                    conexion_by_expediente[expediente] = self.get_contratista_by_expediente(expediente)
+                email_connection, id_connection = conexion_by_expediente[expediente]
                 # 20260821 Gil solicita que salgan los folios aunque su expediente no exista en Exp de Tecnicos
                 # if not email_connection:
                 #     print(f'[ERROR] No se pudo encontrar el email para el expediente = {email_o_expediente}')
@@ -912,6 +952,16 @@ class Stock(Stock):
         """
         return self.area_interna(self.unlist((data_copes.get(orden.get('cope')) or {}).get('area_almacen')))
 
+    def get_copes_by_areas_almacen(self, data_copes, areas_almacen):
+        """
+        COPES de `data_copes` que son de alguna de las Areas Almacen pedidas
+        (get_areas_filtro()), para no mandar todos los del almacen al query de OS.
+        """
+        return [
+            cope for cope, data in data_copes.items()
+            if any(self.normalizar_area(a) in areas_almacen for a in self.as_list(data.get('area_almacen')) if isinstance(a, str))
+        ]
+
     def get_areas_almacen(self, copes, data_copes):
         """ Areas Almacen (valor interno, sin repetidos) de una lista de COPES. """
         areas = []
@@ -1035,6 +1085,35 @@ class Stock(Stock):
                 continue
             folios_salida.append(orden)
         return folios_salida
+
+    def get_generaciones_area(self, area, warehouse):
+        """
+        Generacion(es) de vales de un Area Almacen para un warehouse
+        (contratista), segun self.indice_generaciones. Si el area no esta se
+        usa el registro con area "all" de ese warehouse.
+        """
+        indice = self.indice_generaciones or {}
+        return indice.get((area, warehouse)) or indice.get(('all', warehouse)) or []
+
+    def split_folios_by_generacion(self, folios_os, nombre_contratista, data_copes):
+        """
+        Reparte las OS de un lote por la Generacion de vales de su Area Almacen:
+        el campo de la Salida es un selector, solo admite una. Las OS de areas
+        sin generacion quedan juntas en la llave (), para que
+        generar_salidas_por_contratista.py las reporte sin afectar a las demas.
+
+        Returns:
+            dict: {(generacion, ...): [OS, ...]}, o {None: folios_os} si no se
+            pidio separar por generacion.
+        """
+        if self.indice_generaciones is None:
+            return {None: folios_os}
+        folios_by_generacion = {}
+        for orden in folios_os:
+            area = self.get_area_almacen_os(orden, data_copes)
+            generaciones = tuple(sorted(self.get_generaciones_area(area, nombre_contratista)))
+            folios_by_generacion.setdefault(generaciones, []).append(orden)
+        return folios_by_generacion
 
     def split_folios_by_tecnico(self, folios_os, nombre_contratista, tecnicos_filtro):
         """
@@ -1517,6 +1596,7 @@ class Stock(Stock):
         desde = response_periodo.get('inicio')
         hasta = response_periodo.get('fin')
 
+        t_inicio = time.time() # TODO: quitar los [TIEMPO] antes de subir a produccion
         dict_productos = self.get_all_products()
         tipos_tarea_para_material = self.get_tipos_tarea_aplica_material()
         kits_products = self.get_kits()
@@ -1555,6 +1635,7 @@ class Stock(Stock):
         # Una consulta de OS por grupo (ver build_filtro_por_recipients()): los
         # contratistas filtrados por tecnico y los completos. Los grupos no
         # comparten contratistas, asi que una OS no puede salir en dos consultas.
+        copes_areas = self.get_copes_by_areas_almacen(data_copes, areas_filtro) if copes and areas_filtro else copes
         params_grupos = []
         for grupo in filtro['grupos']:
             conexiones_contratista, expedientes_contratista = None, None
@@ -1566,19 +1647,29 @@ class Stock(Stock):
                     return self.set_status('error', msg[0].upper() + msg[1:])
             # allAreas: el grupo no se filtra por area
             areas_grupo = None if grupo.get('todas_areas') else areas_os
-            params_grupos.append((conexiones_contratista, expedientes_contratista, grupo['tecnicos'], areas_grupo))
+            copes_grupo = copes if grupo.get('todas_areas') else copes_areas
+            if copes and not copes_grupo:
+                # Las areas pedidas no tienen COPES para este almacen: no puede haber
+                # OS. No se consulta, porque sin COPES el query quedaria sin ese filtro
+                print(f'... sin COPES de las areas {areas_filtro} para el almacen {wh_origen}, no se consultan OS de {grupo["contratistas"]}')
+                continue
+            print(f'... COPES a consultar: {len(copes_grupo or [])} de {len(copes or [])}')
+            params_grupos.append((conexiones_contratista, expedientes_contratista, grupo['tecnicos'], areas_grupo, copes_grupo))
 
+        print(f'[TIEMPO] catalogos y filtros: {time.time() - t_inicio:.1f}s', flush=True)
+        t_inicio = time.time()
         records_orden_servicio = itertools.chain.from_iterable(
             self.get_records_orden_de_servicio(
-                desde, hasta, tecnologia, conexiones=conexiones, copes=copes, expedientes=expedientes,
+                desde, hasta, tecnologia, conexiones=conexiones, copes=copes_grupo, expedientes=expedientes,
                 areas=areas_grupo, tecnicos=tecnicos
             )
-            for conexiones, expedientes, tecnicos, areas_grupo in params_grupos
+            for conexiones, expedientes, tecnicos, areas_grupo, copes_grupo in params_grupos
         )
         # print('records_orden_servicio =',list(records_orden_servicio))
         # stop
 
         group_conexiones, dict_email_id_conexion, dict_folios_reclamados = self.get_conexiones_orden_servicio(records_orden_servicio)
+        print(f'[TIEMPO] consulta de OS y expedientes: {time.time() - t_inicio:.1f}s', flush=True)
 
         hay_filtro = bool(contratistas_filtro or areas_filtro or tecnicos_filtro)
         msg_sin_os_filtro = f'No se encontraron órdenes de servicio para {self.describir_filtro(contratistas_filtro, areas_filtro, tecnicos_filtro, self.get_contratistas_todas_areas_txt(filtro))} en el periodo indicado'
@@ -1639,21 +1730,26 @@ class Stock(Stock):
                                 )
                                 if not folios_lote:
                                     continue
-                            rows_materiales, folios_considerados_fibra, folios_considerados_cobre, no_aplican_fibra, no_aplican_cobre, msgs_no_aplica = self.calcular_material_estimado(
-                                folios_lote, dict_productos, tipos_tarea_para_material, kits_products, nombre_contratista, type_report
-                            )
-                            if salida_por_tecnico:
-                                for row in rows_materiales:
-                                    row['location'] = location_salida
-                            total_rows_materiales.extend(rows_materiales)
+                            # Una Salida por Generacion de vales (sin separar en los demas reportes)
+                            folios_by_generacion = self.split_folios_by_generacion(folios_lote, nombre_contratista, data_copes)
+                            for generaciones, folios_generacion in folios_by_generacion.items():
+                                rows_materiales, folios_considerados_fibra, folios_considerados_cobre, no_aplican_fibra, no_aplican_cobre, msgs_no_aplica = self.calcular_material_estimado(
+                                    folios_generacion, dict_productos, tipos_tarea_para_material, kits_products, nombre_contratista, type_report
+                                )
+                                if type_report == 'vale_por_contratista':
+                                    for row in rows_materiales:
+                                        row['generaciones'] = generaciones
+                                        if salida_por_tecnico:
+                                            row['location'] = location_salida
+                                total_rows_materiales.extend(rows_materiales)
 
-                            total_folios_considerados_fibra.extend(folios_considerados_fibra)
-                            total_folios_considerados_cobre.extend(folios_considerados_cobre)
+                                total_folios_considerados_fibra.extend(folios_considerados_fibra)
+                                total_folios_considerados_cobre.extend(folios_considerados_cobre)
 
-                            total_folios_no_considerados_fibra.extend(no_aplican_fibra)
-                            total_folios_no_considerados_cobre.extend(no_aplican_cobre)
+                                total_folios_no_considerados_fibra.extend(no_aplican_fibra)
+                                total_folios_no_considerados_cobre.extend(no_aplican_cobre)
 
-                            total_no_aplican.extend(msgs_no_aplica)
+                                total_no_aplican.extend(msgs_no_aplica)
 
         if hay_filtro and not total_rows_materiales:
             if self.areas_omitidas:
@@ -1750,7 +1846,8 @@ class Stock(Stock):
         type_report == 'vale_por_contratista' (un row por batch de area/
         tecnologia/location) en un "vale" por nombre_contratista y location
         (los tecnicos propios llevan un vale por tecnico, ver
-        split_folios_by_tecnico(); el resto, location None): suma
+        split_folios_by_tecnico(); el resto, location None) y, si se pidio
+        separar, por Generacion de vales (split_folios_by_generacion()): suma
         suggestedQuantity de un mismo sku entre batches y el total de
         ordenes de servicio del contratista (recipientProduction).
 
@@ -1761,12 +1858,13 @@ class Stock(Stock):
 
         Returns:
             list[dict]: un vale (misma estructura que recibe
-            salida_de_materiales.py) por cada nombre_contratista encontrado.
+            salida_de_materiales.py) por cada nombre_contratista / location /
+            generacion encontrado.
         """
         vales_by_contratista = {}
         for row in rows_materiales:
             nombre_contratista = row['nombre_contratista']
-            vale = vales_by_contratista.setdefault((nombre_contratista, row.get('location')), {
+            vale = vales_by_contratista.setdefault((nombre_contratista, row.get('location'), row.get('generaciones')), {
                 'items_by_sku': {}, 'ordenesCount': 0, 'instalacionesCount': 0, 'copes': [], 'areas': [], 'tecnologias': []
             })
             vale['ordenesCount'] += row['ordenesCount']
@@ -1780,7 +1878,7 @@ class Stock(Stock):
         fecha_evento = datetime.now().strftime('%Y-%m-%dT%H:%M:%S.000Z')
 
         vales = []
-        for (nombre_contratista, location), vale in vales_by_contratista.items():
+        for (nombre_contratista, location, _), vale in vales_by_contratista.items():
             items_vale = list(vale['items_by_sku'].values())
             if not items_vale:
                 # Ninguna de sus OS aplico material: no se genera una Salida vacia
