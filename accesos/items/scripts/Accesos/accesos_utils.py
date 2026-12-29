@@ -1526,6 +1526,16 @@ class Accesos(Accesos):
                 for i, item in enumerate(grupo)
             }
 
+        # La inspección solo se escribe si viene: el patch mezcla los campos de la
+        # fila, así que lo que no se manda conserva lo guardado (2612-1933).
+        inspeccion_material = {
+            'cant_fisica':   f['cantidad_fisica_material'],
+            'cant_buena':    f['cantidad_buena_material'],
+            'cant_danada':   f['cantidad_danada_material'],
+            'cant_faltante': f['cantidad_faltante_material'],
+            'evidencia':     f['evidencia_material'],
+            'comentario':    f['comentario_material'],
+        }
         materiales = data.get('materiales', []) or []
         if materiales:
             answers[f['grupo_materiales']] = {
@@ -1533,16 +1543,11 @@ class Accesos(Accesos):
                     f['producto_material']:        m.get('producto', ''),
                     f['lote_material']:            m.get('lote', ''),
                     f['cantidad_material']:        m.get('cant_esperada', ''),
-                    f['cantidad_fisica_material']: m.get('cant_fisica', ''),
-                    f['cantidad_buena_material']:   m.get('cant_buena', ''),
-                    f['cantidad_danada_material']:  m.get('cant_danada', ''),
-                    f['cantidad_faltante_material']: m.get('cant_faltante', ''),
                     f['peso_material']:            m.get('peso', ''),
                     f['volumen_material']:         m.get('volumen', ''),
                     f['no_referencia_material']:   m.get('ref', ''),
                     f['lugar_material']:           'contenedor' if str(m.get('ref', '')).startswith('contenedor') else 'remolque' if str(m.get('ref', '')).startswith('remolque') else 'vehiculo',
-                    f['evidencia_material']:       m.get('evidencia', []),
-                    f['comentario_material']:      m.get('comentario', ''),
+                    **{campo: m[clave] for clave, campo in inspeccion_material.items() if clave in m},
                 }
                 for i, m in enumerate(materiales)
             }
@@ -1653,6 +1658,8 @@ class Accesos(Accesos):
                     f['cantidad_faltante_material']: m.get('cantidad_faltante', ''),
                     f['peso_material']:            m.get('peso', ''),
                     f['volumen_material']:         m.get('volumen', ''),
+                    f['evidencia_material']:       m.get('evidencia', []),
+                    f['comentario_material']:      m.get('comentario', ''),
                 }
                 for i, m in enumerate(current.get('materiales', []))
                 if i not in indexes_borrar

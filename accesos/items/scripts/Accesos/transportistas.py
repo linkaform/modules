@@ -963,8 +963,10 @@ if __name__ == "__main__":
     folio = data.get("folio", None)
     locations = data.get("locations", None)
     location = data.get("location", None)
-    date_from = data.get("date_from", None)
-    date_to = data.get("date_to", None)
+    # La app manda solo "fecha" (un día); el front manda el rango.
+    fecha = data.get("fecha")
+    date_from = data.get("date_from") or fecha
+    date_to = data.get("date_to") or fecha
     tipo_de_vehiculo = data.get("tipo_de_vehiculo", None)
     proveedor_cliente = data.get("proveedor_cliente", None)
     anden_asignado = data.get("anden_asignado", None)
