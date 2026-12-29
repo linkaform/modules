@@ -255,13 +255,14 @@ class Stock(Stock):
             self.f['field_vale_tecnologia']: calculation_data.get('tecnologias'),
             self.f['field_vale_num_instalaciones']: calculation_data.get('instalacionesCount'),
         }
-        # Area(s) (checkbox, lista) y Generacion de vales (selector, un solo
-        # valor en texto), en valor interno, ver
-        # generar_salidas_por_contratista.py; solo si vienen
+        # Area(s) y Generacion de vales (ambos checkbox: se guardan en lista),
+        # en valor interno, ver generar_salidas_por_contratista.py; solo si
+        # vienen. generacionVales llega en texto: es una por Salida
         if calculation_data.get('areasAlmacen'):
             answers[self.f['field_vale_auto_area']] = calculation_data['areasAlmacen']
         if calculation_data.get('generacionVales'):
-            answers[self.f['field_generacion_vales']] = calculation_data['generacionVales']
+            generacion = calculation_data['generacionVales']
+            answers[self.f['field_generacion_vales']] = generacion if isinstance(generacion, list) else [generacion]
         return answers
 
     def get_origin_warehouse(self, saved_answers=None):

@@ -197,6 +197,11 @@ class Stock(Stock):
             if field_id not in answers_salida and field_id in original_answers:
                 answers_salida[field_id] = original_answers[field_id]
 
+        # Generacion de vales es checkbox; las Salidas de cuando era selector la tienen en texto
+        field_generacion = self.f['field_generacion_vales']
+        if isinstance(answers_salida.get(field_generacion), str):
+            answers_salida[field_generacion] = [answers_salida[field_generacion]] if answers_salida[field_generacion] else []
+
     def actualizar_salida_materiales(self):
         """
         Recibe en self.data el `id` (folio) del registro a editar (mas el

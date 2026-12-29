@@ -142,7 +142,7 @@ class Stock(Stock):
 
     def get_generacion_vale(self, vale):
         """
-        Generacion de vales de la Salida (el campo es un selector: solo una).
+        Generacion de vales de la Salida (una sola por Salida; se guarda en lista, es checkbox).
         Los vales ya vienen separados por generacion, ver
         split_folios_by_generacion() en consultar_material_estimado.py, asi que
         todas sus Areas Almacen (calculation.areasAlmacen) comparten la misma.

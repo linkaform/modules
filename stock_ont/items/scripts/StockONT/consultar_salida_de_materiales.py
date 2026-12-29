@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import sys
+from pymongo.errors import OperationFailure
 from salida_de_materiales import Stock
 from account_settings import *
 
@@ -259,6 +260,19 @@ class Stock(Stock):
             'finalLocation': self.unlist(contratista_wh_dest.get(self.stk.WH.f['warehouse_location_dest'])),
         }
 
+    def _unbuild_areas_generacion(self, row):
+        """
+        Area(s) (lista) y Generacion de vales (checkbox con una sola por
+        Salida, se regresa en texto), en valor interno ("san_luis_potosi") y
+        con los mismos nombres que build_answers_calculation(). Las Salidas
+        anteriores a esos campos regresan [] y None.
+        """
+        areas = row.get(self.f['field_vale_auto_area']) or []
+        return {
+            'areasAlmacen': areas if isinstance(areas, list) else [areas],
+            'generacionVales': self.unlist(row.get(self.f['field_generacion_vales'])) or None,
+        }
+
     def _get_recipient_warehouse(self, row, final_contratista):
         """
         Regresa (warehouse, location) del almacen del contratista: el que se
@@ -276,7 +290,7 @@ class Stock(Stock):
 
     def get_production_OS(self, final_contratista, wh_origen, tipos_tarea=None, date_from='2025-12-01'):
         """
-        Consulta las Ordenes de Servicio (FTTH y COBRE, cuenta de Admin) del
+        Cuenta las Ordenes de Servicio (FTTH y COBRE, cuenta de Admin) del
         contratista con fecha de liquidacion >= `date_from`, solo de los
         COPES configurados para el almacen origen (get_copes_to_filter) y cuyo
         Tipo de Tarea aplica material (get_tipos_tarea_aplica_material), igual
@@ -287,8 +301,8 @@ class Stock(Stock):
         `tipos_tarea` permite pasar ya consultado get_tipos_tarea_aplica_material().
 
         Returns:
-            list | None: OS encontradas (solo los campos de `projection`), o None si el contratista no esta en el
-            catalogo o no hay COPES para el almacen origen.
+            list | None: [{form_id, tipo_tarea, total}], cuantas OS hay por forma y Tipo de Tarea, o None si el
+            contratista no esta en el catalogo o no hay COPES para el almacen origen.
         """
         if not final_contratista:
             return None
@@ -327,7 +341,7 @@ class Stock(Stock):
         ]
 
         query_production = {
-            # Redundante con el $or por tecnologia, pero en el primer nivel permite usar el indice de form_id
+            # Redundante con el $or por tecnologia, pero en el primer nivel permite usar el indice de form_id (si falla el hint)
             'form_id': {'$in': self.FORMS_ID_FTTH + self.FORMS_ID_COBRE},
             'deleted_at': {'$exists': False},
             'connection_id': int(id_user),
@@ -350,19 +364,36 @@ class Stock(Stock):
             ],
         }
 
-        projection = {
-            '_id': 1,
-            'folio': 1,
-            'form_id': 1,
-            'connection_id': 1,
-            'answers.f1054000a0100000000000a2': 1, # area
-            'answers.f1054000a010000000000002': 1, # cope
-            'answers.f1054000a010000000000021': 1, # tipo de tarea FTTH
-            'answers.f1054000a0100000000000a4': 1, # tipo de tarea COBRE
-            'answers.f1054000a02000000000fa02': 1, # fecha de liquidacion
-            'answers.5a1eecfbb43fdd65914505a1': 1, # fecha de liquidacion
-        }
-        return list(cr_admin.find(query_production, projection))
+        # Se cuentan en Mongo: un contratista puede tener decenas de miles de OS y
+        # bajarlas una por una tardaba ~40 s
+        pipeline = [
+            {'$match': query_production},
+            {'$group': {
+                '_id': {
+                    'form_id': '$form_id',
+                    # Igual que el $ifNull de get_records_orden_de_servicio()
+                    'tipo_tarea': {'$ifNull': [
+                        '$answers.f1054000a010000000000021', # tipo de tarea FTTH
+                        '$answers.f1054000a0100000000000a4', # tipo de tarea COBRE
+                    ]},
+                },
+                'total': {'$sum': 1},
+            }},
+        ]
+        try:
+            # Sin el hint Mongo elige otro indice y tarda casi el doble
+            rows = list(cr_admin.aggregate(pipeline, hint={'connection_id': 1}))
+        except OperationFailure as e:
+            if e.code != 2: # 2 = BadValue: el indice del hint no existe
+                raise
+            print(f"ADVERTENCIA: no se pudo usar el indice connection_id, se consulta sin el: {e}")
+            rows = list(cr_admin.aggregate(pipeline))
+
+        return [{
+            'form_id': row['_id']['form_id'],
+            'tipo_tarea': row['_id'].get('tipo_tarea'),
+            'total': row['total'],
+        } for row in rows]
 
     def get_consumo_os_by_code(self, ordenes_servicio, tipos_tarea, kits_products):
         """
@@ -384,17 +415,16 @@ class Stock(Stock):
         consumo_by_code = {}
         count_folios_metraje = {'fibra': 0, 'cobre': 0}
         for orden_servicio in ordenes_servicio:
-            answers_os = orden_servicio.get('answers', {})
             tipo_os = 'cobre' if orden_servicio['form_id'] in self.FORMS_ID_COBRE else 'fibra'
-            # Igual que el $ifNull de get_records_orden_de_servicio()
-            tipo_tarea = answers_os.get('f1054000a010000000000021')
-            if tipo_tarea is None:
-                tipo_tarea = answers_os.get('f1054000a0100000000000a4')
-
-            list_productos, _ = self.get_kit_products_os(orden_servicio['form_id'], tipo_tarea, tipos_tarea, kits_products)
+            list_productos, _ = self.get_kit_products_os(
+                orden_servicio['form_id'], orden_servicio['tipo_tarea'], tipos_tarea, kits_products
+            )
             for data_product in list_productos or []:
-                cantidad_producto = self.apply_regla_metraje(
-                    data_product.get('cantidad') or 0, data_product.get('unidad_medida'), tipo_os, count_folios_metraje
+                # La regla de metraje se aplica folio por folio, por eso no se multiplica por el total
+                cantidad_producto = sum(
+                    self.apply_regla_metraje(
+                        data_product.get('cantidad') or 0, data_product.get('unidad_medida'), tipo_os, count_folios_metraje
+                    ) for _ in range(orden_servicio['total'])
                 )
                 product_code = str(data_product['clave_producto'])
                 consumo_by_code[product_code] = consumo_by_code.get(product_code, 0) + cantidad_producto
@@ -535,6 +565,7 @@ class Stock(Stock):
             'stage': self.inv_map_salida_stages.get(self.unlist(row.get(self.f['field_status_transferencia']))),
             'originWarehouse': self.unlist(origen.get(self.stk.WH.f['warehouse_location'])),
             'recipient': recipient,
+            **self._unbuild_areas_generacion(row),
             'items': self._fill_recipient_stock(row, self._unbuild_items(row), recipient.get('finalContratista')),
             'events': self._unbuild_bitacora(row.get(self.f['field_grp_bitacora']) or []),
             'delivery': self._unbuild_delivery(row),
