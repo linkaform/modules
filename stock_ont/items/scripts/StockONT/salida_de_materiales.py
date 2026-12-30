@@ -5,6 +5,10 @@ from account_settings import *
 
 class Stock(Stock):
     """docstring for Stock"""
+    # Tipo de vale de las Salidas nuevas; generar_salidas_por_contratista.py lo
+    # cambia a "automático"
+    TIPO_VALE = 'extraordinario'
+
     def __init__(self, settings, sys_argv=None, use_api=False):
         super().__init__(settings, sys_argv=sys_argv, use_api=use_api)
         self.data = self.data.get('data')
@@ -332,6 +336,10 @@ class Stock(Stock):
         answers_salida.update(self.build_answers_delivery(self.data.get('delivery', {}) or {}))
         answers_salida.update(self.build_answers_transportista(self.data.get('delivery', {}) or {}, saved_answers))
         answers_salida.update(self.build_answers_calculation(self.data.get('calculation')))
+        if saved_answers is None:
+            # Solo al crear: al editar se conserva el guardado, ver
+            # keep_saved_fields() en actualizar_salida_de_materiales.py
+            answers_salida[self.f['field_tipo_vale']] = self.TIPO_VALE
 
         # print('answers_salida =', simplejson.dumps(answers_salida, indent=4))
 
@@ -361,7 +369,7 @@ class Stock(Stock):
         disponible}, uno por cada almacen desde el que sale el sku, y
         disponibleQuantity es la suma de esos almacenes. Cada recipient lleva su originWarehouse.
 
-        Si el registro trae areasAlmacen y generacionVales, se incluyen en su
+        Si el registro trae areasAlmacen, generacionVales y tipoVale, se incluyen en su
         elemento de individual y en sus recipients de grouped_by_sku.
 
         Returns:
@@ -413,7 +421,7 @@ class Stock(Stock):
             recipient_name = recipient_data.get('name') or ''
             final_contratista = recipient_data.get('finalContratista')
             final_location = recipient_data.get('finalLocation')
-            areas_generacion = {k: registro[k] for k in ('areasAlmacen', 'generacionVales') if k in registro}
+            datos_vale = {k: registro[k] for k in ('areasAlmacen', 'generacionVales', 'tipoVale') if k in registro}
 
             resultados_individual.append({
                 'folio': folio,
@@ -425,7 +433,7 @@ class Stock(Stock):
                     'finalContratista': final_contratista,
                     'finalLocation': final_location,
                 },
-                **areas_generacion,
+                **datos_vale,
                 'totalItems': len(registro.get('items', [])),
                 'stage': registro.get('stage'),
             })
@@ -467,7 +475,7 @@ class Stock(Stock):
                     'name': recipient_name,
                     'finalContratista': final_contratista,
                     'finalLocation': final_location,
-                    **areas_generacion,
+                    **datos_vale,
                 })
 
         for grupo_sku in grupos_by_sku.values():

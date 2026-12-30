@@ -182,7 +182,7 @@ class Stock(Stock):
         """
         patch_record reemplaza todos los answers, y el front no manda los
         datos del calculo (periodo/areas/tecnologias/No. Instalaciones/Area(s)/
-        Generacion de vales) ni el
+        Generacion de vales), el Tipo de vale ni el
         folio del Vale de Materiales generado; se toman del registro guardado
         para que no se pierdan en el patch.
 
@@ -192,7 +192,7 @@ class Stock(Stock):
         """
         for field_key in ('field_vale_periodo', 'field_vale_area', 'field_vale_tecnologia',
                           'field_vale_num_instalaciones', 'field_salida_folio_vale',
-                          'field_vale_auto_area', 'field_generacion_vales'):
+                          'field_vale_auto_area', 'field_generacion_vales', 'field_tipo_vale'):
             field_id = self.f[field_key]
             if field_id not in answers_salida and field_id in original_answers:
                 answers_salida[field_id] = original_answers[field_id]

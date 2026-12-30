@@ -232,6 +232,8 @@ class Stock(Stock):
 
             # Folio del Vale de Materiales generado (solo en la forma de Salida)
             'field_salida_folio_vale': '6ac719fefced217e102d49cd',
+            # Tipo de vale: "extraordinario" o "automático" (solo en la forma de Salida)
+            'field_tipo_vale': '6b355256be2478ec855d5264',
             # Comentarios del proceso de entrega (folios generados o errores)
             'field_salida_comentarios_entrega': '6b129c2a955c25fb16980a91',
 

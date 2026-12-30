@@ -16,6 +16,8 @@ ESPERA_CONFIRMAR_SALIDA = 2
 
 class Stock(Stock):
     """docstring for Stock"""
+    TIPO_VALE = 'automático'
+
     def __init__(self, settings, sys_argv=None, use_api=False):
         super().__init__(settings, sys_argv=sys_argv, use_api=use_api)
 
@@ -374,6 +376,7 @@ class Stock(Stock):
                 'createdAt': self.format_created_at(created_at),
                 'originWarehouse': vale.get('originWarehouse'),
                 'recipient': vale.get('recipient') or {},
+                'tipoVale': self.TIPO_VALE,
                 'items': vale.get('items', []),
                 'stage': 'created',
             })

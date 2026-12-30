@@ -273,6 +273,13 @@ class Stock(Stock):
             'generacionVales': self.unlist(row.get(self.f['field_generacion_vales'])) or '',
         }
 
+    def _unbuild_tipo_vale(self, row):
+        """
+        Tipo de vale: "extraordinario" o "automático"; "" en las Salidas
+        anteriores al campo.
+        """
+        return self.unlist(row.get(self.f['field_tipo_vale'])) or ''
+
     def _get_recipient_warehouse(self, row, final_contratista):
         """
         Regresa (warehouse, location) del almacen del contratista: el que se
@@ -568,6 +575,7 @@ class Stock(Stock):
             'originWarehouse': self.unlist(origen.get(self.stk.WH.f['warehouse_location'])),
             'recipient': recipient,
             **self._unbuild_areas_generacion(row),
+            'tipoVale': self._unbuild_tipo_vale(row),
             'items': self._fill_recipient_stock(row, self._unbuild_items(row), recipient.get('finalContratista')),
             'events': self._unbuild_bitacora(row.get(self.f['field_grp_bitacora']) or []),
             'delivery': self._unbuild_delivery(row),
