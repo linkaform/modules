@@ -361,6 +361,9 @@ class Stock(Stock):
         disponible}, uno por cada almacen desde el que sale el sku, y
         disponibleQuantity es la suma de esos almacenes. Cada recipient lleva su originWarehouse.
 
+        Si el registro trae areasAlmacen y generacionVales, se incluyen en su
+        elemento de individual y en sus recipients de grouped_by_sku.
+
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}.
         """
@@ -410,6 +413,7 @@ class Stock(Stock):
             recipient_name = recipient_data.get('name') or ''
             final_contratista = recipient_data.get('finalContratista')
             final_location = recipient_data.get('finalLocation')
+            areas_generacion = {k: registro[k] for k in ('areasAlmacen', 'generacionVales') if k in registro}
 
             resultados_individual.append({
                 'folio': folio,
@@ -421,6 +425,7 @@ class Stock(Stock):
                     'finalContratista': final_contratista,
                     'finalLocation': final_location,
                 },
+                **areas_generacion,
                 'totalItems': len(registro.get('items', [])),
                 'stage': registro.get('stage'),
             })
@@ -462,6 +467,7 @@ class Stock(Stock):
                     'name': recipient_name,
                     'finalContratista': final_contratista,
                     'finalLocation': final_location,
+                    **areas_generacion,
                 })
 
         for grupo_sku in grupos_by_sku.values():

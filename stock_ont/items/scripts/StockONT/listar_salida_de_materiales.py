@@ -27,7 +27,8 @@ class Stock(Stock):
         Material (FORM_ID_SALIDAS) cuyo stage sea distinto de "entregado"
         (delivered), y regresa el mismo formato {individual, grouped_by_sku}
         que generar_salidas_por_contratista.py (ver
-        build_individual_and_grouped_response() en salida_de_materiales.py).
+        build_individual_and_grouped_response() en salida_de_materiales.py),
+        mas areasAlmacen y generacionVales de cada Salida.
 
         Returns:
             dict: {individual: [...], grouped_by_sku: [...]}.
@@ -60,6 +61,7 @@ class Stock(Stock):
                 'createdAt': self.format_created_at(registro_db.get('created_at')),
                 'originWarehouse': self._get_origin_warehouse(answers),
                 'recipient': self._unbuild_recipient(answers),
+                **self._unbuild_areas_generacion(answers),
                 'items': self._unbuild_items(answers, ns_need_by_sku),
                 'stage': stage,
             })

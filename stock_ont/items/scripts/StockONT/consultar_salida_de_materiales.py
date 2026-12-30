@@ -265,12 +265,12 @@ class Stock(Stock):
         Area(s) (lista) y Generacion de vales (checkbox con una sola por
         Salida, se regresa en texto), en valor interno ("san_luis_potosi") y
         con los mismos nombres que build_answers_calculation(). Las Salidas
-        anteriores a esos campos regresan [] y None.
+        anteriores a esos campos regresan [] y "".
         """
         areas = row.get(self.f['field_vale_auto_area']) or []
         return {
             'areasAlmacen': areas if isinstance(areas, list) else [areas],
-            'generacionVales': self.unlist(row.get(self.f['field_generacion_vales'])) or None,
+            'generacionVales': self.unlist(row.get(self.f['field_generacion_vales'])) or '',
         }
 
     def _get_recipient_warehouse(self, row, final_contratista):
