@@ -919,7 +919,7 @@ class Stock(Stock):
                 expected_code = product_code_by_sku.get(sku)
                 if expected_code and self.unlist(r['_id'].get('product_code')) != expected_code:
                     continue
-                stock[sku] += sign * (r.get('total') or 0)
+                stock[sku] = self.round_qty(stock[sku] + sign * (r.get('total') or 0))
 
         # move_in / move_out (stock_one_many_one)
         move_group = f['move_group']
@@ -1025,7 +1025,7 @@ class Stock(Stock):
                 scrap_by_code[code] = scrap_by_code.get(code, 0) + (r.get('scrap') or 0) + (r.get('cuarentin') or 0)
 
             for sku in skus:
-                stock[sku] -= scrap_by_code.get(product_code_by_sku.get(sku), 0)
+                stock[sku] = self.round_qty(stock[sku] - scrap_by_code.get(product_code_by_sku.get(sku), 0))
 
         return stock
 
@@ -1210,6 +1210,14 @@ class Stock(Stock):
             for rec_cat in records_catalog 
             if rec_cat.get('5d641731ddd3adcc24778a9d') 
         }
+
+    def round_qty(self, value):
+        """
+        Redondea a 2 decimales una cantidad calculada, para que las sumas no
+        dejen residuos (1.9500000000000002 -> 1.95). Lo que no sea float
+        (enteros, None, texto) se regresa igual.
+        """
+        return round(value, 2) if isinstance(value, float) else value
 
     def get_delivered_quantity(self, item):
         """
@@ -1478,7 +1486,7 @@ class Stock(Stock):
                 total_evidences.extend(damage.get('evidence', []))
 
         damage_report = {
-            '6a8f105cf579313536b1984d': total_quantity,
+            '6a8f105cf579313536b1984d': self.round_qty(total_quantity),
             '6a8f10acae2709fa995fc6be': self.list_to_str(total_notes)
         }
 
@@ -1628,7 +1636,7 @@ class Stock(Stock):
                 self.f['obj_products']: info_catalog_sku
             }
             info_material[ self.bitacora_transportista_fields['cantidad_desglose'] ] = data_material.get('expectedQuantity', 0)
-            info_material[ self.bitacora_transportista_fields['cantidad_sugerida_desglose'] ] = data_material.get('suggestedQuantity', 0)
+            info_material[ self.bitacora_transportista_fields['cantidad_sugerida_desglose'] ] = self.round_qty(data_material.get('suggestedQuantity', 0))
             info_material[ self.bitacora_transportista_fields['cantidad_acumulada_desglose'] ] = data_material.get('receivedQuantity', 0)
             info_material.update( self.get_damage_reports( data_material.get('damageReports', []) ) )
 

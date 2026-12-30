@@ -112,7 +112,9 @@ class Stock(Stock):
                     self.f['field_vale_cantidad']: 0,
                 }
 
-            materiales_by_sku[sku][self.f['field_vale_cantidad']] += cantidad
+            materiales_by_sku[sku][self.f['field_vale_cantidad']] = self.round_qty(
+                materiales_by_sku[sku][self.f['field_vale_cantidad']] + cantidad
+            )
 
         return list(materiales_by_sku.values())
 

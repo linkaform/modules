@@ -183,7 +183,7 @@ class Stock(Stock):
                 'unit': self.unlist(producto.get(self.f['field_unidad_medida'])),
                 'nsNeed': ns_need_by_sku.get(sku, False),
                 'expectedQuantity': row_material.get(self.bitacora_transportista_fields['cantidad_desglose']),
-                'suggestedQuantity': row_material.get(self.bitacora_transportista_fields['cantidad_sugerida_desglose']),
+                'suggestedQuantity': self.round_qty(row_material.get(self.bitacora_transportista_fields['cantidad_sugerida_desglose'])),
                 'receivedQuantity': row_material.get(self.bitacora_transportista_fields['cantidad_acumulada_desglose']),
                 'recipientStock': row_material.get(self.f['recipient_stock']),
                 'recipientProduction': row_material.get(self.f['recipient_production']),
@@ -475,7 +475,9 @@ class Stock(Stock):
         for item in items:
             sku = item.get('sku')
             if sku in stock_contratista and not item.get('recipientStock'):
-                item['recipientStock'] = stock_contratista[sku] - consumo_by_code.get(str(product_code_by_sku.get(sku)), 0)
+                item['recipientStock'] = self.round_qty(
+                    stock_contratista[sku] - consumo_by_code.get(str(product_code_by_sku.get(sku)), 0)
+                )
 
         return items
 

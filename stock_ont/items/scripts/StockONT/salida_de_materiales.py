@@ -133,7 +133,7 @@ class Stock(Stock):
         grp_materiales, grp_boxes, grp_pallets, grp_series, _grp_missing = self.build_grp_materiales(materiales_data, is_transfer=True)
 
         for row_material, item in zip(grp_materiales, materiales_data):
-            row_material[self.f['recipient_stock']] = item.get('recipientStock', 0)
+            row_material[self.f['recipient_stock']] = self.round_qty(item.get('recipientStock', 0))
             row_material[self.f['recipient_production']] = item.get('recipientProduction', 0)
 
         return grp_materiales, grp_boxes, grp_pallets, grp_series
@@ -431,7 +431,7 @@ class Stock(Stock):
 
             for item in registro.get('items', []):
                 sku = item.get('sku')
-                quantity = item.get('suggestedQuantity', 0)
+                quantity = self.round_qty(item.get('suggestedQuantity', 0))
 
                 grupo_sku = grupos_by_sku.setdefault(sku, {
                     'sku': sku,
@@ -441,7 +441,7 @@ class Stock(Stock):
                     'disponibleByWarehouse': {},
                     'recipients': [],
                 })
-                grupo_sku['totalQuantity'] += quantity
+                grupo_sku['totalQuantity'] = self.round_qty(grupo_sku['totalQuantity'] + quantity)
 
                 if origin_warehouse not in grupo_sku['disponibleByWarehouse']:
                     disponible_wh = stock_wh.get(sku, 0)
@@ -452,7 +452,7 @@ class Stock(Stock):
                     whs_contados = grupo_sku.setdefault('_whs_contados', set())
                     if wh_loc not in whs_contados:
                         whs_contados.add(wh_loc)
-                        grupo_sku['disponibleQuantity'] += disponible_wh
+                        grupo_sku['disponibleQuantity'] = self.round_qty(grupo_sku['disponibleQuantity'] + disponible_wh)
 
                 grupo_sku['recipients'].append({
                     'folio': folio,

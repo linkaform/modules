@@ -1362,7 +1362,7 @@ class Stock(Stock):
                 rows_materiales.append({
                     "area": area,
                     "produccion": data_area['produccion'],
-                    "sugerido": data_area['sugerido'],
+                    "sugerido": self.round_qty(data_area['sugerido']),
                 })
             return rows_materiales, folios_aplicados_fibra, folios_aplicados_cobre, folios_no_aplicados_fibra, folios_no_aplicados_cobre, msgs_no_aplica
 
@@ -1392,7 +1392,7 @@ class Stock(Stock):
                 rows_by_area.append({
                     "area": area,
                     "produccion": data_area['produccion'],
-                    "sugerido": data_area['sugerido'],
+                    "sugerido": self.round_qty(data_area['sugerido']),
                 })
                 total_produccion += data_area['produccion']
                 total_sugerido += data_area['sugerido']
@@ -1786,7 +1786,7 @@ class Stock(Stock):
 
                 for row in total_rows_materiales:
                     totales["total_produccion"] += row.get("total_produccion", 0)
-                    totales["total_sugerido"] += row.get("total_sugerido", 0)
+                    totales["total_sugerido"] = self.round_qty(totales["total_sugerido"] + row.get("total_sugerido", 0))
                     totales["total_materiales"] += row.get("total_materiales", 0)
 
                 return [totales]
@@ -1807,7 +1807,7 @@ class Stock(Stock):
                     rows_by_material.extend(row.get("by_material", []))
                     rows_materiales_xls.extend(row.get("by_material_xls", []))
                     totales["total_produccion"] += row.get("total_produccion", 0)
-                    totales["total_sugerido"] += row.get("total_sugerido", 0)
+                    totales["total_sugerido"] = self.round_qty(totales["total_sugerido"] + row.get("total_sugerido", 0))
                     totales["total_materiales"] += row.get("total_materiales", 0)
 
                 resp_material_xls = self.build_xls_file(
@@ -1873,7 +1873,7 @@ class Stock(Stock):
                 vale[key].extend(v for v in row.get(key, []) if v not in vale[key])
             for item in row['items']:
                 acumulado = vale['items_by_sku'].setdefault(item['sku'], {**item, 'suggestedQuantity': 0})
-                acumulado['suggestedQuantity'] += item['suggestedQuantity']
+                acumulado['suggestedQuantity'] = self.round_qty(acumulado['suggestedQuantity'] + item['suggestedQuantity'])
 
         fecha_evento = datetime.now().strftime('%Y-%m-%dT%H:%M:%S.000Z')
 

@@ -67,7 +67,7 @@ class Stock(Stock):
             expected_quantity += row_material.get(self.f_bitacora['cantidad_desglose']) or 0
             damage_reports_count += row_material.get(FIELD_DAMAGE_QUANTITY) or 0
 
-        return expected_quantity, damage_reports_count
+        return self.round_qty(expected_quantity), self.round_qty(damage_reports_count)
 
     def listar_recibo_materiales(self):
         """
